@@ -1,0 +1,314 @@
+package fileproxy
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"devproxy/internal/config"
+	"devproxy/internal/limiter"
+	"devproxy/internal/netguard"
+)
+
+const tokenSecret = "dp-00000000000000000000000000000000"
+
+type testProvider struct{ snap *config.Snapshot }
+
+func (p testProvider) Snapshot() *config.Snapshot { return p.snap }
+
+type fakeDoer struct {
+	req  *http.Request
+	resp *http.Response
+	err  error
+}
+
+func (f *fakeDoer) Do(r *http.Request) (*http.Response, error) {
+	f.req = r
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.resp, nil
+}
+
+func loadSnapshot(t *testing.T, extra string) *config.Snapshot {
+	t.Helper()
+	cfg := `
+file_listen = "127.0.0.1:18080"
+registry_listen = "127.0.0.1:18081"
+registry_public_url = "https://ghcr.example.com"
+
+[[tokens]]
+name = "main"
+secret = "` + tokenSecret + `"
+` + extra + `
+[[rules]]
+name = "raw"
+host = "raw.githubusercontent.com"
+path = "/**"
+`
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loaded.Snapshot
+}
+
+func newHandler(t *testing.T, snap *config.Snapshot, doer *fakeDoer) (*Handler, *bytes.Buffer) {
+	t.Helper()
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	return New(testProvider{snap: snap}, limiter.New(time.UTC), doer, log, "test"), &buf
+}
+
+func request(method, target, query string) *http.Request {
+	return &http.Request{
+		Method:     method,
+		URL:        &url.URL{Path: target, RawQuery: query},
+		Header:     http.Header{},
+		RemoteAddr: "127.0.0.1:1234",
+	}
+}
+
+func response(status int, body string, header http.Header) *http.Response {
+	if header == nil {
+		header = http.Header{}
+	}
+	return &http.Response{
+		StatusCode:    status,
+		Header:        header,
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}
+}
+
+func TestHealthAndRoutes(t *testing.T) {
+	snap := loadSnapshot(t, "")
+	h, _ := newHandler(t, snap, &fakeDoer{})
+	for _, tc := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{http.MethodGet, "/healthz", http.StatusOK},
+		{http.MethodGet, "/robots.txt", http.StatusOK},
+		{http.MethodGet, "/v2/", http.StatusNotFound},
+		{http.MethodPost, "/" + tokenSecret + "/https://raw.githubusercontent.com/o/r/main/a", http.StatusMethodNotAllowed},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(tc.method, tc.path, ""))
+		if rec.Code != tc.status {
+			t.Errorf("%s %s = %d, want %d", tc.method, tc.path, rec.Code, tc.status)
+		}
+	}
+}
+
+func TestAuthRuleAndTargets(t *testing.T) {
+	snap := loadSnapshot(t, "")
+	h, _ := newHandler(t, snap, &fakeDoer{})
+	for _, tc := range []struct {
+		name   string
+		path   string
+		status int
+	}{
+		{"invalid token", "/bad/https://raw.githubusercontent.com/o/r/main/a", http.StatusUnauthorized},
+		{"rule denied", "/" + tokenSecret + "/https://example.com/a", http.StatusForbidden},
+		{"ghcr blocked", "/" + tokenSecret + "/https://ghcr.io/v2/", http.StatusForbidden},
+		{"loopback not in rules", "/" + tokenSecret + "/https://127.0.0.1/", http.StatusForbidden},
+		{"missing url", "/" + tokenSecret + "/", http.StatusBadRequest},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(http.MethodGet, tc.path, ""))
+		if rec.Code != tc.status {
+			t.Errorf("%s = %d, want %d (body %q)", tc.name, rec.Code, tc.status, rec.Body.String())
+		}
+	}
+}
+
+func TestProxySuccess(t *testing.T) {
+	snap := loadSnapshot(t, "")
+	header := http.Header{}
+	header.Set("Content-Type", "text/plain")
+	header.Set("Set-Cookie", "a=b")
+	header.Set("Strict-Transport-Security", "max-age=1")
+	header.Set("WWW-Authenticate", "Basic")
+	doer := &fakeDoer{resp: response(http.StatusOK, "hello", header)}
+	h, logs := newHandler(t, snap, doer)
+	req := request(http.MethodGet, "/"+tokenSecret+"/https://raw.githubusercontent.com/o/r/main/a", "x=1")
+	req.Header.Set("Range", "bytes=0-1")
+	req.Header.Set("Cookie", "client=1")
+	req.Header.Set("Authorization", "Bearer client")
+	req.Header.Set("Referer", "https://secret.example/")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "hello" {
+		t.Fatalf("response = %d %q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Set-Cookie") != "" || rec.Header().Get("WWW-Authenticate") != "" || rec.Header().Get("Strict-Transport-Security") != "" {
+		t.Fatal("unsafe response headers passed")
+	}
+	if rec.Header().Get("Content-Security-Policy") != "sandbox" || rec.Header().Get("X-Request-Id") == "" {
+		t.Fatal("security headers missing")
+	}
+	if doer.req == nil {
+		t.Fatal("upstream request missing")
+	}
+	if got := doer.req.Header.Get("Range"); got != "bytes=0-1" {
+		t.Errorf("Range = %q", got)
+	}
+	if got := doer.req.Header.Get("Accept-Encoding"); got != "identity" {
+		t.Errorf("Accept-Encoding = %q", got)
+	}
+	if doer.req.Header.Get("Cookie") != "" || doer.req.Header.Get("Authorization") != "" || doer.req.Header.Get("Referer") != "" {
+		t.Error("client credentials forwarded")
+	}
+	if strings.Contains(logs.String(), tokenSecret) || strings.Contains(logs.String(), "x=1") {
+		t.Fatalf("log leaked token/query: %s", logs.String())
+	}
+}
+
+func TestHead(t *testing.T) {
+	snap := loadSnapshot(t, "")
+	h, _ := newHandler(t, snap, &fakeDoer{resp: response(http.StatusOK, "body", http.Header{"Content-Type": {"text/plain"}})})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodHead, "/"+tokenSecret+"/https://raw.githubusercontent.com/o/r/main/a", ""))
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD = %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestQuotaContentLength(t *testing.T) {
+	snap := loadSnapshot(t, "daily_bytes = 1")
+	doer := &fakeDoer{resp: response(http.StatusOK, "hello", nil)}
+	h, _ := newHandler(t, snap, doer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/https://raw.githubusercontent.com/o/r/main/a", ""))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("quota status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("Retry-After missing")
+	}
+	if doer.req == nil {
+		t.Fatal("precheck should have made upstream request")
+	}
+}
+
+func TestUpstreamErrors(t *testing.T) {
+	snap := loadSnapshot(t, "")
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{errors.New("network"), http.StatusBadGateway},
+		{fmt.Errorf("%w: 127.0.0.1", netguard.ErrBlockedAddress), http.StatusForbidden},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout},
+	} {
+		h, _ := newHandler(t, snap, &fakeDoer{err: tc.err})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/https://raw.githubusercontent.com/o/r/main/a", ""))
+		if rec.Code != tc.status {
+			t.Errorf("error %v => %d, want %d", tc.err, rec.Code, tc.status)
+		}
+	}
+}
+
+func TestOpenModeAndRangeAnd304(t *testing.T) {
+	// Open bypasses rules for a non-GitHub host; ghcr is still a hard block.
+	snap := loadSnapshot(t, "")
+	snap.Open = true
+	doer := &fakeDoer{resp: response(http.StatusOK, "open", nil)}
+	h, _ := newHandler(t, snap, doer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/https://example.com/", ""))
+	if rec.Code != http.StatusOK || rec.Body.String() != "open" {
+		t.Fatalf("open mode = %d %q", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/https://ghcr.io/v2/", ""))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("open mode ghcr = %d", rec.Code)
+	}
+
+	// Range is forwarded and 206 headers are preserved.
+	header := http.Header{}
+	header.Set("Content-Range", "bytes 0-2/10")
+	doer = &fakeDoer{resp: response(http.StatusPartialContent, "abc", header)}
+	h, _ = newHandler(t, snap, doer)
+	req := request(http.MethodGet, "/"+tokenSecret+"/https://example.com/x", "")
+	req.Header.Set("Range", "bytes=0-2")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != "abc" || rec.Header().Get("Content-Range") != "bytes 0-2/10" {
+		t.Fatalf("range = %d %q %q", rec.Code, rec.Body.String(), rec.Header().Get("Content-Range"))
+	}
+	if got := doer.req.Header.Get("Range"); got != "bytes=0-2" {
+		t.Fatalf("upstream Range = %q", got)
+	}
+
+	// 304 has no body and preserves the validator.
+	header = http.Header{}
+	header.Set("ETag", `"x"`)
+	doer = &fakeDoer{resp: response(http.StatusNotModified, "ignored", header)}
+	h, _ = newHandler(t, snap, doer)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/https://example.com/x", ""))
+	if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 || rec.Header().Get("ETag") != `"x"` {
+		t.Fatalf("304 = %d body=%q etag=%q", rec.Code, rec.Body.String(), rec.Header().Get("ETag"))
+	}
+}
+
+func TestUpstreamStatusAnd416(t *testing.T) {
+	snap := loadSnapshot(t, "")
+	for _, tc := range []struct {
+		status int
+		header http.Header
+	}{
+		{http.StatusUnauthorized, http.Header{"WWW-Authenticate": {"Basic"}}},
+		{http.StatusForbidden, http.Header{"Set-Cookie": {"a=b"}, "Alt-Svc": {`h3=":443"`}}},
+		{http.StatusRequestedRangeNotSatisfiable, http.Header{"Content-Range": {"bytes */10"}}},
+	} {
+		doer := &fakeDoer{resp: response(tc.status, "upstream", tc.header)}
+		h, _ := newHandler(t, snap, doer)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/https://raw.githubusercontent.com/o/r/main/a", ""))
+		if rec.Code != tc.status || rec.Body.String() != "upstream" {
+			t.Errorf("status %d => %d %q", tc.status, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("WWW-Authenticate") != "" || rec.Header().Get("Set-Cookie") != "" || rec.Header().Get("Alt-Svc") != "" {
+			t.Errorf("status %d leaked unsafe header", tc.status)
+		}
+	}
+}
+
+func TestClientAbortLogs499(t *testing.T) {
+	snap := loadSnapshot(t, "")
+	doer := &fakeDoer{err: context.Canceled}
+	h, logs := newHandler(t, snap, doer)
+	req := request(http.MethodGet, "/"+tokenSecret+"/https://raw.githubusercontent.com/o/r/main/a", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(logs.String(), `"status":499`) {
+		t.Fatalf("499 not logged: %s", logs.String())
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("abort wrote body: %q", rec.Body.String())
+	}
+}

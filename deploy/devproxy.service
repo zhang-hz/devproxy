@@ -1,0 +1,28 @@
+[Unit]
+Description=devproxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=devproxy
+Group=devproxy
+ExecStart=/usr/local/bin/devproxy run -config /etc/devproxy/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

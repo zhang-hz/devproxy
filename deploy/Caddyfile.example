@@ -1,0 +1,22 @@
+# devproxy Caddy example.
+# Verify that Caddy preserves the file entry's double slash; otherwise use nginx
+# with merge_slashes off. Access logs are discarded because URL tokens are in
+# path and image references.
+
+files.example.com {
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+	}
+	log {
+		output discard
+	}
+}
+
+ghcr.example.com {
+	reverse_proxy 127.0.0.1:8081 {
+		flush_interval -1
+	}
+	log {
+		output discard
+	}
+}

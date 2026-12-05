@@ -1,0 +1,5 @@
+/bin/
+/dist/
+/config.toml
+*.local.toml
+/.tmp/

@@ -1,0 +1,282 @@
+package fileproxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/netip"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"time"
+
+	"devproxy/internal/config"
+	"devproxy/internal/httpx"
+	"devproxy/internal/limiter"
+	"devproxy/internal/netguard"
+	"devproxy/internal/rewrite"
+)
+
+type Provider interface {
+	Snapshot() *config.Snapshot
+}
+
+type Handler struct {
+	provider Provider
+	limiter  *limiter.Limiter
+	client   httpx.Doer
+	log      *slog.Logger
+	version  string
+}
+
+func New(provider Provider, lim *limiter.Limiter, client httpx.Doer, log *slog.Logger, version string) *Handler {
+	if log == nil {
+		log = slog.Default()
+	}
+	if version == "" {
+		version = "dev"
+	}
+	return &Handler{provider: provider, limiter: lim, client: client, log: log, version: version}
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rec := httpx.NewStatusRecorder(w)
+	id := httpx.RequestID()
+	rec.Header().Set("X-Request-Id", id)
+	start := time.Now()
+
+	var tokenName, upHost, upPath, errKind string
+	logStatus := 0
+
+	defer func() {
+		if p := recover(); p != nil {
+			h.log.Error("panic", "entry", "files", "request_id", id, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+			errKind = "panic"
+			if rec.Status == 0 {
+				httpx.WriteFileError(rec, id, http.StatusInternalServerError, "internal error")
+			}
+		}
+		status := rec.Status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if logStatus != 0 {
+			status = logStatus
+		}
+		attrs := []any{
+			"entry", "files",
+			"request_id", id,
+			"token", tokenName,
+			"method", r.Method,
+			"upstream_host", upHost,
+			"upstream_path", upPath,
+			"status", status,
+			"bytes", rec.Bytes,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"client_ip", httpx.ClientIP(r, trustedProxies(h.provider)),
+			"user_agent", truncate(r.UserAgent(), 256),
+		}
+		if errKind != "" {
+			attrs = append(attrs, "error", errKind)
+		}
+		h.log.Info("request", attrs...)
+	}()
+
+	path := r.URL.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	switch path {
+	case "/healthz":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			httpx.MethodNotAllowed(rec, id)
+			return
+		}
+		writePlain(rec, id, http.StatusOK, "ok\n")
+		return
+	case "/robots.txt":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			httpx.MethodNotAllowed(rec, id)
+			return
+		}
+		writePlain(rec, id, http.StatusOK, "User-agent: *\nDisallow: /\n")
+		return
+	}
+	if path == "/v2" || strings.HasPrefix(path, "/v2/") {
+		httpx.WriteFileError(rec, id, http.StatusNotFound, "not found")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		httpx.MethodNotAllowed(rec, id)
+		return
+	}
+
+	token, rest, ok := splitToken(path)
+	if !ok || token == "" {
+		errKind = "invalid_token"
+		httpx.WriteFileError(rec, id, http.StatusUnauthorized, "invalid token")
+		return
+	}
+	snap := h.provider.Snapshot()
+	if snap == nil {
+		errKind = "no_snapshot"
+		httpx.WriteFileError(rec, id, http.StatusServiceUnavailable, "service unavailable")
+		return
+	}
+	tok, found := snap.Lookup(token)
+	if !found || !tok.Active(time.Now()) {
+		errKind = "invalid_token"
+		httpx.WriteFileError(rec, id, http.StatusUnauthorized, "invalid token")
+		return
+	}
+	tokenName = tok.Name
+	if rest == "" {
+		errKind = "missing_url"
+		httpx.WriteFileError(rec, id, http.StatusBadRequest, "missing upstream URL")
+		return
+	}
+
+	target, err := rewrite.Parse(rest, r.URL.RawQuery, snap.AllowedSchemes, snap.AllowedPorts)
+	if err != nil {
+		errKind = "invalid_url"
+		switch {
+		case errors.Is(err, rewrite.ErrTooLong):
+			httpx.WriteFileError(rec, id, http.StatusRequestURITooLong, "upstream URL too long")
+		case errors.Is(err, rewrite.ErrForbidden):
+			httpx.WriteFileError(rec, id, http.StatusForbidden, "upstream target forbidden")
+		default:
+			httpx.WriteFileError(rec, id, http.StatusBadRequest, "invalid upstream URL")
+		}
+		return
+	}
+	upHost, upPath = target.Host, target.Path
+	if !snap.Open && !snap.MatchRules(target.OriginalHost, target.OriginalPath) &&
+		!snap.MatchRules(target.Host, target.Path) {
+		errKind = "rule_denied"
+		httpx.WriteFileError(rec, id, http.StatusForbidden, "target not allowed")
+		return
+	}
+
+	lease, decision := h.limiter.Admit(tok.Sum, tok.Limits, snap.GlobalMaxConcurrency)
+	if lease == nil {
+		errKind = "limit_" + string(decision.Reason)
+		setRetryAfter(rec, decision.RetryAfter)
+		httpx.WriteFileError(rec, id, http.StatusTooManyRequests, "rate limit exceeded")
+		return
+	}
+	defer lease.Release()
+
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target.URLString(), nil)
+	if err != nil {
+		errKind = "request"
+		httpx.WriteFileError(rec, id, http.StatusInternalServerError, "internal error")
+		return
+	}
+	copyRequestHeaders(req, r)
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("User-Agent", "devproxy/"+h.version)
+
+	resp, err := h.client.Do(req)
+	if err != nil {
+		if r.Context().Err() != nil {
+			logStatus = 499
+			return
+		}
+		errKind = "upstream"
+		status := http.StatusBadGateway
+		if errors.Is(err, netguard.ErrBlockedAddress) {
+			status = http.StatusForbidden
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			status = http.StatusGatewayTimeout
+		}
+		httpx.WriteFileError(rec, id, status, "upstream error")
+		return
+	}
+	defer resp.Body.Close()
+
+	if r.Method == http.MethodGet && resp.ContentLength >= 0 && !lease.AllowContentLength(resp.ContentLength) {
+		errKind = "limit_daily_bytes"
+		setRetryAfter(rec, lease.RetryAfterDaily())
+		httpx.WriteFileError(rec, id, http.StatusTooManyRequests, "daily byte quota exceeded")
+		return
+	}
+
+	httpx.CopyFileHeaders(rec.Header(), resp.Header)
+	httpx.SecurityHeaders(rec.Header(), id)
+	rec.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead || resp.StatusCode == http.StatusNotModified ||
+		resp.StatusCode == http.StatusNoContent {
+		return
+	}
+	buf := make([]byte, 32*1024)
+	n, copyErr := io.CopyBuffer(rec, resp.Body, buf)
+	lease.AddBytes(n)
+	if copyErr != nil {
+		if r.Context().Err() != nil || errors.Is(copyErr, context.Canceled) {
+			logStatus = 499
+			return
+		}
+		errKind = "stream"
+		h.log.Warn("stream error", "entry", "files", "request_id", id, "error", copyErr)
+	}
+}
+
+func splitToken(path string) (token, rest string, ok bool) {
+	trimmed := strings.TrimPrefix(path, "/")
+	if trimmed == path {
+		return "", "", false
+	}
+	i := strings.IndexByte(trimmed, '/')
+	if i < 0 {
+		return trimmed, "", true
+	}
+	return trimmed[:i], trimmed[i+1:], true
+}
+
+func copyRequestHeaders(dst, src *http.Request) {
+	for _, name := range []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since", "Accept"} {
+		for _, v := range src.Header.Values(name) {
+			dst.Header.Add(name, v)
+		}
+	}
+}
+
+func writePlain(w http.ResponseWriter, id string, status int, body string) {
+	httpx.SecurityHeaders(w.Header(), id)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, body)
+}
+
+func setRetryAfter(w http.ResponseWriter, d time.Duration) {
+	sec := int(math.Ceil(d.Seconds()))
+	if sec < 1 {
+		sec = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(sec))
+}
+
+func trustedProxies(p Provider) []netip.Prefix {
+	if p == nil {
+		return nil
+	}
+	s := p.Snapshot()
+	if s == nil {
+		return nil
+	}
+	return s.TrustedProxies
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}

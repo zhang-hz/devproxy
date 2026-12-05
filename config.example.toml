@@ -1,0 +1,46 @@
+# devproxy example configuration.
+# Copy to /etc/devproxy/config.toml, replace the token, and reload the service.
+# The token below is a well-known placeholder and must not be used in production.
+
+file_listen = "127.0.0.1:8080"
+registry_listen = "127.0.0.1:8081"
+registry_public_url = "https://ghcr.example.com"
+
+open = false
+allowed_schemes = ["https"]
+allowed_ports = [443]
+max_redirects = 10
+redirect_hosts = []
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+quota_timezone = "Asia/Shanghai"
+
+[limits]
+default_qps = 10
+default_daily_requests = 5000
+default_daily_bytes = 5368709120
+default_max_concurrency = 16
+global_max_concurrency = 64
+
+[[tokens]]
+name = "main"
+secret = "dp-00000000000000000000000000000000"
+enabled = true
+expires_at = ""
+
+[[rules]]
+name = "github golang/go"
+host = "github.com"
+path = "/golang/go/**"
+enabled = true
+
+[[rules]]
+name = "github raw golang/go"
+host = "raw.githubusercontent.com"
+path = "/golang/go/**"
+enabled = true
+
+[[rules]]
+name = "ghcr astral-sh/uv"
+host = "ghcr.io"
+path = "/v2/astral-sh/uv/**"
+enabled = true
