@@ -43,7 +43,7 @@ devproxy 是单用户、配置驱动的 HTTP 文件与 OCI 镜像拉取反代。
 - **Registry 路由固定 GHCR**：不支持 Docker Hub 或其他 OCI registry；目标 host 不来自用户输入。
 - **token 进入镜像引用**：`docker pull ghcr.example.com/<token>/<owner>/<image>:tag` 会把 token 写进命令历史、CI 日志与访问日志；这与文件 URL 中的 token 风险相同，依赖配额、轮换与日志脱敏兜底。
 - **文件入口不承载 GHCR**：文件入口的初始目标与重定向目标都拒绝 `ghcr.io`；Registry API、匿名 token 端点与 GHCR 认证只经 Registry 入口，避免通过文件路径绕过 Registry 规则或暴露 token 端点。
-- **配额是内存近似值**：日字节在响应结束时按实际写出量累加；未知长度的单个在途响应可能有限超出；重启清零。Docker 拉取会拆成 manifest、blob 等多个请求，逐请求计入 QPS、请求数与字节数。
+- **配额是内存计数**：日字节按原子预留和实际写出量计算；未知长度流按块预留，额度耗尽立即中断；重启清零。Docker 拉取会拆成 manifest、blob 等多个请求，逐请求计入 QPS、请求数与字节数。
 - **Registry 路径受控**：`/v2/<token>/<repository>/<operation>` 的仓库与操作段在解码后拒绝 `.`/`..`、反斜杠、NUL 与控制字符；防止通过路径穿越把请求引向 `ghcr.io/token` 或其他非 Registry 路径。
 - **站点网页到 raw 的自动改写只覆盖内置域名**；其他代码托管站点通过其 raw 直链访问。
 
@@ -99,7 +99,7 @@ devproxy 是单用户、配置驱动的 HTTP 文件与 OCI 镜像拉取反代。
 ## 使用模型
 
 1. **准备配置**：生成符合 Registry 仓库语法的 token，写入同一份 TOML；配置两个监听地址、文件/Registry 规则、配额、`open`、允许的 scheme/端口、GHCR 公开 origin 与重定向白名单。配置文件按明文凭证管理，权限仅限服务账号。
-2. **启动与反向代理**：进程同时绑定两个回环端口；外部反向代理把文件域名转发到文件端口、把 Registry 域名转发到 Registry 端口，并终止 TLS。两个域名的访问日志都必须关闭或脱敏。
+2. **启动与反向代理**：进程同时绑定两个回环端口；外部反向代理把文件域名转发到文件端口、把 Registry 域名转发到 Registry 端口，并终止 TLS。两个域名的访问日志和错误日志都必须关闭或脱敏。
 3. **文件访问**：访问者使用 `https://files.example.com/<token>/https://raw.githubusercontent.com/...`；服务完成 token 鉴权、URL 解析/改写、规则授权、配额准入、上游请求与流式回传。
 4. **镜像拉取**：`docker pull ghcr.example.com/<token>/<owner>/<image>:tag`。Docker 先请求 `/v2/`，再请求 `/v2/<token>/<owner>/<image>/...`；服务剥离 token、按 `ghcr.io` 上游路径授权、获取/注入 GHCR token，并流式返回 manifest 与 blob。
 5. **轮换与维护**：编辑同一份配置并发送 `SIGHUP`；两个入口同时切换到新快照，在途请求继续使用旧快照。删除 token 后两个入口的新请求立即 401；GHCR token 缓存与配额计数在内存中，进程重启后清空。
@@ -109,7 +109,7 @@ devproxy 是单用户、配置驱动的 HTTP 文件与 OCI 镜像拉取反代。
 - 系统运行在公网；两个外部域名分别构成文件与 Registry 的访问边界，前置反向代理终止 TLS。Go 进程只监听回环地址，不内置 TLS。
 - 系统没有管理面、管理员会话或后台 API；token 与规则的"管理"完全由本地配置文件和 `SIGHUP` 完成。
 - token 明文存在于配置文件；配置文件权限必须是服务账号可读、其他用户不可读。日志、文档与错误响应不得出现 token、GHCR bearer token 或含 token 的完整 URL。
-- 文件域名的 URL 与 Docker 镜像引用都会进入反向代理访问日志、命令历史与 CI 日志；部署必须关闭或脱敏访问日志，用户必须把 token 当作 bearer 凭证轮换。
+- 文件域名的 URL 与 Docker 镜像引用都会进入反向代理访问日志、命令历史与 CI 日志；部署必须关闭或脱敏访问日志和错误日志，用户必须把 token 当作 bearer 凭证轮换。
 - GHCR bearer token 只存在于代理内存与出站请求头；代理不向客户端发起认证挑战，不透传 `WWW-Authenticate`。token 缓存按键为仓库，不按 URL token 隔离，因为其权限仅是公开拉取。
 - 两个上游入口都是不可信输入；系统校验 scheme、端口、host、IP、路径与 Registry 操作段。GHCR 上游固定为 `ghcr.io`，token 端点固定，不随客户端输入变化。
 - 系统不向上游发送客户端 Cookie、Authorization、Referer 或转发头；响应方向剥离 `Set-Cookie`、HSTS、`WWW-Authenticate` 等头，并添加隔离性安全头。Registry 的 `Link` 只重写到配置的公开 origin。

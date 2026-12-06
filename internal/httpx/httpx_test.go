@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRequestID(t *testing.T) {
@@ -108,5 +109,24 @@ func TestStatusRecorder(t *testing.T) {
 	_, _ = sr.Write([]byte("abc"))
 	if sr.Status != http.StatusCreated || sr.Bytes != 3 || rec.Body.String() != "abc" {
 		t.Fatalf("recorder = %+v", sr)
+	}
+}
+
+func TestIPLimiter(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	l := NewIPLimiter(1, 1, time.Minute)
+	l.now = func() time.Time { return now }
+	if !l.Allow("a") {
+		t.Fatal("first request denied")
+	}
+	if l.Allow("a") {
+		t.Fatal("second request allowed")
+	}
+	if !l.Allow("b") {
+		t.Fatal("independent IP denied")
+	}
+	now = now.Add(time.Second)
+	if !l.Allow("a") {
+		t.Fatal("refill denied")
 	}
 }

@@ -189,13 +189,13 @@ registry_listen = "127.0.0.1:18081"
 registry_public_url = "http://ghcr.example.com"
 open = true
 `
-	path := writeConfig(t, cfg, 0o644)
+	path := writeConfig(t, cfg, 0o640)
 	loaded, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(loaded.Warnings, "\n")
-	for _, want := range []string{"readable by group/other", "not loopback", "uses http", "no tokens", "open=true"} {
+	for _, want := range []string{"not loopback", "uses http", "no tokens", "open=true"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("warnings missing %q: %v", want, loaded.Warnings)
 		}
@@ -235,4 +235,32 @@ func parseAddr(t *testing.T, s string) netip.Addr {
 		t.Fatal(err)
 	}
 	return ip
+}
+
+func TestRedirectPathAllowed(t *testing.T) {
+	loaded, err := Load(writeConfig(t, validConfig, 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := loaded.Snapshot
+	if !s.RedirectPathAllowed("raw.githubusercontent.com", "/o/r/main/a.txt") {
+		t.Fatal("rule-allowed redirect path denied")
+	}
+	if s.RedirectPathAllowed("raw.githubusercontent.com", "/other/a.txt") {
+		t.Fatal("rule-denied redirect path allowed")
+	}
+	if !s.RedirectPathAllowed("objects.githubusercontent.com", "/anything") {
+		t.Fatal("host without rule denied")
+	}
+	s.Open = true
+	if !s.RedirectPathAllowed("raw.githubusercontent.com", "/other/a.txt") {
+		t.Fatal("open redirect path denied")
+	}
+}
+
+func TestLoadRejectsWorldReadable(t *testing.T) {
+	_, err := Load(writeConfig(t, validConfig, 0o644))
+	if err == nil || !strings.Contains(err.Error(), "permissions") {
+		t.Fatalf("world-readable config accepted: %v", err)
+	}
 }

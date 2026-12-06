@@ -10,6 +10,7 @@ func TestHostPattern(t *testing.T) {
 	}{
 		{"example.com", "example.com", true},
 		{"example.com", "EXAMPLE.COM.", true},
+		{"example.com", "example.com...", true},
 		{"example.com", "www.example.com", false},
 		{"*.example.com", "www.example.com", true},
 		{"*.example.com", "example.com", false},
@@ -87,6 +88,7 @@ func TestRedirectAllowed(t *testing.T) {
 		{"denied", "github.com", "evil.example", nil, false, nil, false},
 		{"open", "github.com", "evil.example", nil, true, nil, true},
 		{"blocked ghcr", "github.com", "ghcr.io", nil, true, []HostPattern{blocked}, false},
+		{"blocked ghcr trailing dots", "github.com", "ghcr.io...", nil, true, []HostPattern{blocked}, false},
 		{"foreign", "ghcr.io", "evil.example", nil, false, nil, false},
 	}
 	for _, tc := range cases {
@@ -95,5 +97,19 @@ func TestRedirectAllowed(t *testing.T) {
 				t.Errorf("RedirectAllowed() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHasHost(t *testing.T) {
+	enabled, _ := CompileRule("a", "*.example.com", "/**", true)
+	disabled, _ := CompileRule("b", "disabled.example.com", "/**", false)
+	if !HasHost([]Rule{enabled}, "sub.example.com") {
+		t.Fatal("enabled wildcard host not found")
+	}
+	if HasHost([]Rule{disabled}, "disabled.example.com") {
+		t.Fatal("disabled host found")
+	}
+	if HasHost(nil, "example.com") {
+		t.Fatal("empty rule set has host")
 	}
 }

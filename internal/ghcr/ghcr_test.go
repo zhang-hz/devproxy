@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestParsePath(t *testing.T) {
@@ -189,5 +190,63 @@ func TestBrokerAccessToken(t *testing.T) {
 	tok, err := b.Get(context.Background(), "a/1")
 	if err != nil || tok != "alt" {
 		t.Fatalf("Get = %q, %v", tok, err)
+	}
+}
+
+func TestBrokerLeaderCancelDoesNotPoisonWaiter(t *testing.T) {
+	f := &fakeDoer{block: make(chan struct{}), started: make(chan struct{}, 1)}
+	b := NewBroker(f, "devproxy/test", 2)
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := b.Get(leaderCtx, "owner/image")
+		leaderDone <- err
+	}()
+	<-f.started
+	followerDone := make(chan error, 1)
+	go func() {
+		tok, err := b.Get(context.Background(), "owner/image")
+		if err == nil && tok != "tok" {
+			err = errors.New("unexpected token")
+		}
+		followerDone <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+	close(f.block)
+	if err := <-followerDone; err != nil {
+		t.Fatalf("follower failed after leader cancellation: %v", err)
+	}
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader failed after shared fetch: %v", err)
+	}
+	if f.calls != 1 {
+		t.Fatalf("calls = %d", f.calls)
+	}
+}
+
+func TestParsePathValidation(t *testing.T) {
+	valid := []string{
+		"/v2/tok/owner/image/manifests/latest",
+		"/v2/tok/owner/image/blobs/sha256:abc",
+		"/v2/tok/owner/image/referrers/sha256:abc",
+	}
+	for _, path := range valid {
+		if _, err := ParsePath(path, ""); err != nil {
+			t.Errorf("valid path %q rejected: %v", path, err)
+		}
+	}
+	invalid := []string{
+		"/v2/tok/Owner/image/manifests/latest",
+		"/v2/tok/owner/image:tag/manifests/latest",
+		"/v2/tok/owner//image/manifests/latest",
+		"/v2/tok/owner/image/manifests/bad%2Ftag",
+		"/v2/tok/owner/image/blobs/not-a-digest",
+		"/v2/tok/owner/image/referrers/not-a-digest",
+	}
+	for _, path := range invalid {
+		if _, err := ParsePath(path, ""); !errors.Is(err, ErrInvalid) {
+			t.Errorf("invalid path %q error = %v", path, err)
+		}
 	}
 }

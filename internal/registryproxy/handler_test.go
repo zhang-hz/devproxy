@@ -416,7 +416,7 @@ func TestBlobRangeAndReferrers(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusPartialContent || rec.Body.Len() != 100 || rec.Header().Get("Content-Range") != "bytes 0-99/1000" {
-		t.Fatalf("blob range = %d %q %q", rec.Code, rec.Body.Len(), rec.Header().Get("Content-Range"))
+		t.Fatalf("blob range = %d %d %q", rec.Code, rec.Body.Len(), rec.Header().Get("Content-Range"))
 	}
 	if got := doer.upstreamReqs[0].Header.Get("Range"); got != "bytes=0-99" {
 		t.Fatalf("upstream Range = %q", got)

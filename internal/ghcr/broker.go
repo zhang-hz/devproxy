@@ -98,7 +98,7 @@ func (b *Broker) Get(ctx context.Context, repo string) (string, error) {
 	b.in[repo] = c
 	b.mu.Unlock()
 
-	token, err := b.fetch(ctx, repo)
+	token, err := b.fetch(context.WithoutCancel(ctx), repo)
 
 	b.mu.Lock()
 	c.token, c.err = token, err

@@ -60,7 +60,7 @@ func (p HostPattern) Match(host string) bool {
 // canonicalizes IP literals.
 func NormalizeHost(host string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
-	h = strings.TrimSuffix(h, ".")
+	h = strings.TrimRight(h, ".")
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
 		h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
 	}
@@ -125,6 +125,18 @@ func CompileRule(name, host, path string, enabled bool) (Rule, error) {
 
 func (r Rule) Match(host, decodedPath string) bool {
 	return r.Enabled && r.Host.Match(host) && r.Path.MatchString(decodedPath)
+}
+
+// HasHost reports whether an enabled rule targets the host. It is used to
+// re-check path restrictions on redirect targets that are themselves covered
+// by a rule.
+func HasHost(rs []Rule, host string) bool {
+	for _, r := range rs {
+		if r.Enabled && r.Host.Match(host) {
+			return true
+		}
+	}
+	return false
 }
 
 func Match(rs []Rule, host, decodedPath string) bool {

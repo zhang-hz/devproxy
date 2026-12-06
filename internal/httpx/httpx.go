@@ -10,11 +10,48 @@ import (
 	"net/netip"
 	"strings"
 	"sync/atomic"
+	"time"
+)
+
+const (
+	WriteIdleTimeout = 60 * time.Second
+	UpstreamTimeout  = 30 * time.Minute
 )
 
 type Doer interface {
 	Do(*http.Request) (*http.Response, error)
 }
+
+// SetWriteDeadline applies an idle write deadline to the response connection.
+// The deadline is refreshed before each body write by DeadlineWriter.
+func SetWriteDeadline(w http.ResponseWriter, d time.Duration) {
+	if w == nil || d <= 0 {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d))
+}
+
+// ClearWriteDeadline removes a previously applied write deadline.
+func ClearWriteDeadline(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+}
+
+// DeadlineWriter refreshes the write deadline before each write so a slow
+// client cannot hold a concurrency slot indefinitely.
+type DeadlineWriter struct {
+	W       http.ResponseWriter
+	Timeout time.Duration
+}
+
+func (w DeadlineWriter) Write(p []byte) (int, error) {
+	SetWriteDeadline(w.W, w.Timeout)
+	return w.W.Write(p)
+}
+
+func (w DeadlineWriter) Unwrap() http.ResponseWriter { return w.W }
 
 var requestCounter atomic.Uint64
 

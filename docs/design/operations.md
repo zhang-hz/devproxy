@@ -69,7 +69,7 @@ enabled = true
 - 不记录 URL token、GHCR token、完整代理 URL、query、上游 `Set-Cookie`、请求头集合。
 - 鉴权失败日志不记录 token 路径段。
 - 启动日志：版本、两个监听地址、Registry 公开 origin、token/规则数量、`open`、配置告警。
-- 应用不实现日志轮转；journald 保留策略由系统配置。生产按 7 天保留，可通过 journald 保留策略或 `journalctl --vacuum-time=7d` 执行；同时对两个域名的反向代理访问日志关闭或脱敏。
+- 应用不实现日志轮转；journald 保留策略由系统配置。生产按 7 天保留，可通过 journald 保留策略或 `journalctl --vacuum-time=7d` 执行；同时对两个域名的反向代理访问日志和错误日志关闭或脱敏。
 
 ## systemd
 
@@ -125,9 +125,13 @@ WantedBy=multi-user.target
 ### nginx 示例
 
 ```nginx
+limit_req_zone $binary_remote_addr zone=devproxy_req:10m rate=100r/s;
+limit_conn_zone $binary_remote_addr zone=devproxy_conn:10m;
+
 # 文件入口
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name files.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/files.example.com/fullchain.pem;
@@ -136,6 +140,9 @@ server {
     merge_slashes off;
     client_max_body_size 0;
     access_log off;
+    error_log /dev/null crit;
+    limit_req zone=devproxy_req burst=200 nodelay;
+    limit_conn devproxy_conn 128;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -146,14 +153,15 @@ server {
         proxy_request_buffering off;
         proxy_buffering off;
         proxy_connect_timeout 10s;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
     }
 }
 
 # Registry 入口
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name ghcr.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/ghcr.example.com/fullchain.pem;
@@ -161,6 +169,9 @@ server {
 
     client_max_body_size 0;
     access_log off;
+    error_log /dev/null crit;
+    limit_req zone=devproxy_req burst=200 nodelay;
+    limit_conn devproxy_conn 128;
 
     location / {
         proxy_pass http://127.0.0.1:8081;
@@ -171,22 +182,29 @@ server {
         proxy_request_buffering off;
         proxy_buffering off;
         proxy_connect_timeout 10s;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
     }
 }
 ```
 
-- `access_log off` 是最简单的防 token 泄漏方式；应用自身日志已提供脱敏访问记录。若必须保留 nginx 访问日志，必须使用脱敏格式删除文件 URL 首段与 `/v2/` 后的 token 段。
+- `access_log off` 与 `error_log /dev/null crit` 是最简单的防 token 泄漏方式；应用自身日志已提供脱敏访问记录。若必须保留 nginx 访问日志或错误日志，必须使用脱敏格式删除文件 URL 首段与 `/v2/` 后的 token 段。
 - 不配置缓存；维持 `proxy_buffering off` 与应用的 `X-Accel-Buffering: no`。
 - 不为两个域名配置 `proxy_cache`；系统本身无内容缓存。
-- 大层下载需要较长的 `proxy_read_timeout`；按实际网络调整。
+- 大层下载使用 300s 空闲超时；应用侧另有固定 100 req/s/IP 粗粒度限速、30 分钟总时长与 60s 写空闲上限。
 - 只允许 GET/HEAD；不需要开启请求体上传。
 
 ### Caddy 示例
 
 ```caddyfile
+{
+    log {
+        output discard
+    }
+}
+
 files.example.com {
+    header Strict-Transport-Security "max-age=31536000"
     reverse_proxy 127.0.0.1:8080 {
         flush_interval -1
     }
@@ -196,6 +214,7 @@ files.example.com {
 }
 
 ghcr.example.com {
+    header Strict-Transport-Security "max-age=31536000"
     reverse_proxy 127.0.0.1:8081 {
         flush_interval -1
     }
@@ -206,7 +225,7 @@ ghcr.example.com {
 ```
 
 - 使用 Caddy 前必须验证它不会折叠文件入口的 `//`；若会折叠，使用 nginx 或调整配置。应用接受 `https:/`，但完整保真优先。
-- `output discard` 避免访问日志记录 token；如果需要日志，必须脱敏。
+- 全局 `log { output discard }` 与站点访问日志 discard 同时关闭运行时/错误日志；如果需要日志，必须脱敏。
 - `flush_interval -1` 保持流式传输。
 
 ## 健康检查与运维
@@ -241,7 +260,7 @@ journalctl -u devproxy -f
 - 生产检查：
   - 两个端口只绑定回环；防火墙不暴露 8080/8081。
   - 两个域名证书有效；文件域名 `merge_slashes off`。
-  - 两个域名访问日志关闭或脱敏。
+  - 两个域名访问日志和错误日志关闭或脱敏。
   - 配置权限 `0640` 或更严格。
   - `registry_public_url` 与实际 Registry 域名一致。
   - 两个入口的 `/healthz` 与 `/v2/` 可达。

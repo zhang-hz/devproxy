@@ -1,6 +1,9 @@
 package limiter
 
 import (
+	"bytes"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -128,4 +131,65 @@ func TestRetryAfterDaily(t *testing.T) {
 		t.Fatalf("RetryAfterDaily() = %v, want 30m", d)
 	}
 	lease.Release()
+}
+
+func TestReserveBytes(t *testing.T) {
+	l := New(time.UTC)
+	lease, _ := l.Admit([32]byte{8}, Limits{DailyBytes: 10}, 0)
+	if lease == nil {
+		t.Fatal("admit failed")
+	}
+	if !lease.ReserveBytes(6) {
+		t.Fatal("first reservation failed")
+	}
+	if lease.ReserveBytes(5) {
+		t.Fatal("over-limit reservation allowed")
+	}
+	lease.RefundBytes(6)
+	if !lease.ReserveBytes(10) {
+		t.Fatal("full reservation failed")
+	}
+	if lease.ReserveBytes(1) {
+		t.Fatal("reservation past limit allowed")
+	}
+	lease.Release()
+}
+
+func TestQuotaWriter(t *testing.T) {
+	l := New(time.UTC)
+	lease, _ := l.Admit([32]byte{9}, Limits{DailyBytes: 10}, 0)
+	var buf bytes.Buffer
+	qw := &QuotaWriter{W: &buf, Lease: lease}
+	if n, err := qw.Write([]byte("123456")); err != nil || n != 6 {
+		t.Fatalf("first write = %d, %v", n, err)
+	}
+	if n, err := qw.Write([]byte("78901")); !errors.Is(err, ErrDailyBytes) || n != 4 {
+		t.Fatalf("over-limit write = %d, %v", n, err)
+	}
+	if buf.Len() != 10 {
+		t.Fatalf("buffer length = %d", buf.Len())
+	}
+}
+
+func TestConcurrentReserveBytes(t *testing.T) {
+	l := New(time.UTC)
+	lease, _ := l.Admit([32]byte{10}, Limits{DailyBytes: 10}, 0)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if lease.ReserveBytes(2) {
+				mu.Lock()
+				ok++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 5 {
+		t.Fatalf("reserved %d chunks, want 5", ok)
+	}
 }

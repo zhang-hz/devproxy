@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -106,8 +107,21 @@ func runCmd(args []string) int {
 	}
 
 	broker := ghcr.NewBroker(registryClient, userAgent(), 512)
-	fileHandler := fileproxy.New(provider, lim, fileClient, log, version)
-	registryHandler := registryproxy.New(provider, lim, broker, registryClient, log, version)
+	ipLimiter := httpx.NewIPLimiter(100, 200, 10*time.Minute)
+	clientIP := httpx.TrustedClientIP(func() []netip.Prefix {
+		if cur := provider.Snapshot(); cur != nil {
+			return cur.TrustedProxies
+		}
+		return nil
+	})
+	fileDeny := func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteFileError(w, httpx.RequestID(), http.StatusTooManyRequests, "request rate limit exceeded")
+	}
+	registryDeny := func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteRegistryError(w, httpx.RequestID(), http.StatusTooManyRequests, "TOOMANYREQUESTS", "request rate limit exceeded")
+	}
+	fileHandler := ipLimiter.Wrap(fileproxy.New(provider, lim, fileClient, log, version), fileDeny, clientIP)
+	registryHandler := ipLimiter.Wrap(registryproxy.New(provider, lim, broker, registryClient, log, version), registryDeny, clientIP)
 
 	fileLn, err := net.Listen("tcp", snap.FileListen)
 	if err != nil {
@@ -276,7 +290,10 @@ func setClients(snap *config.Snapshot, provider *snapshotProvider, fileDyn, regi
 		if cur == nil {
 			return false
 		}
-		return rules.RedirectAllowed(from.Hostname(), to.Hostname(), cur.RedirectHosts, cur.Open, []rules.HostPattern{blockedGHCR})
+		if !rules.RedirectAllowed(from.Hostname(), to.Hostname(), cur.RedirectHosts, cur.Open, []rules.HostPattern{blockedGHCR}) {
+			return false
+		}
+		return cur.RedirectPathAllowed(to.Hostname(), to.Path)
 	}
 	fileClient := netguard.New(netguard.Options{
 		AllowedSchemes:  snap.AllowedSchemes,
@@ -289,7 +306,10 @@ func setClients(snap *config.Snapshot, provider *snapshotProvider, fileDyn, regi
 		if cur == nil {
 			return false
 		}
-		return rules.RedirectAllowed(from.Hostname(), to.Hostname(), cur.RedirectHosts, cur.Open, nil)
+		if !rules.RedirectAllowed(from.Hostname(), to.Hostname(), cur.RedirectHosts, cur.Open, nil) {
+			return false
+		}
+		return cur.RedirectPathAllowed(to.Hostname(), to.Path)
 	}
 	registryClient := netguard.New(netguard.Options{
 		AllowedSchemes:  map[string]bool{"https": true},

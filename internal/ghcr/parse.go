@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -15,6 +16,12 @@ var (
 )
 
 const MaxPathLength = 8192
+
+var (
+	repositoryRE = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$`)
+	tagRE        = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	digestRE     = regexp.MustCompile(`^[a-z0-9]+(?:[.+_-][a-z0-9]+)*:[a-fA-F0-9]+$`)
+)
 
 type Operation string
 
@@ -97,8 +104,15 @@ func ParsePath(path, rawQuery string) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := decodeRegistryPath(ref); err != nil {
+	if len(repo) > 255 || !repositoryRE.MatchString(repo) {
+		return nil, fmt.Errorf("%w: invalid repository", ErrInvalid)
+	}
+	decodedRef, err := decodeRegistryPath(ref)
+	if err != nil {
 		return nil, err
+	}
+	if !validReference(op, decodedRef) {
+		return nil, fmt.Errorf("%w: invalid reference", ErrInvalid)
 	}
 	if hasBadRaw(strings.Join(parts, "/")) || hasBadRaw(rawQuery) {
 		return nil, fmt.Errorf("%w: control character", ErrInvalid)
@@ -143,6 +157,19 @@ func decodeRegistryPath(s string) (string, error) {
 		}
 	}
 	return decoded, nil
+}
+
+func validReference(op Operation, ref string) bool {
+	switch op {
+	case OpManifest:
+		return tagRE.MatchString(ref) || digestRE.MatchString(ref)
+	case OpBlob, OpReferrers:
+		return digestRE.MatchString(ref)
+	case OpTags:
+		return ref == "list"
+	default:
+		return false
+	}
 }
 
 func hasBadRaw(s string) bool {

@@ -56,10 +56,11 @@
 | CFG-09 | token 过期时间非法 | 拒绝 |
 | CFG-10 | 规则重复 name、非法 host/path glob | 拒绝 |
 | CFG-11 | 负数配额 | 拒绝 |
-| CFG-12 | group/other 可读、非回环、open、无 token、无规则、http | 告警但继续 |
+| CFG-12 | 非回环、open、无 token、无规则、http | 告警但继续 |
 | CFG-13 | `SIGHUP` 合法新配置 | 两个入口都使用新快照 |
 | CFG-14 | `SIGHUP` 非法配置 | 保留旧快照，记录错误 |
 | CFG-15 | `SIGHUP` 修改监听地址/Registry origin | 监听变化告警忽略；origin 生效 |
+| CFG-16 | 配置文件对其他用户可读或组可写 | 拒绝启动 |
 
 ### 鉴权
 
@@ -139,7 +140,7 @@
 | FILE-10 | 416 | 透传 |
 | FILE-11 | 上游 Set-Cookie/HSTS/Alt-Svc | 被剥离 |
 | FILE-12 | 安全头 | CSP sandbox/nosniff/no-referrer |
-| FILE-13 | 日字节 Content-Length 超限 | 写头前 429 |
+| FILE-13 | 日字节超限 | 已知长度写头前 429；未知长度流中硬中断 |
 | FILE-14 | 客户端中止 | 499 日志，Lease 释放 |
 | FILE-15 | 文件域名 `/v2/` | 404 |
 | FILE-16 | 文件域名 ghcr.io | 403 |
@@ -186,7 +187,7 @@
 |---|---|---|
 | LIM-01 | QPS 超限 | 429 + Retry-After 1 |
 | LIM-02 | 日请求超限 | 429 + 到次日零点秒数 |
-| LIM-03 | 日字节超限 | GET Content-Length 预检 429 |
+| LIM-03 | 日字节超限 | 已知长度写头前 429；未知长度流中硬中断 |
 | LIM-04 | 单 token 并发满 | 非阻塞 429 |
 | LIM-05 | 全局并发满 | 非阻塞 429 |
 | LIM-06 | 两入口共享同一 token | 计数合并 |
@@ -222,6 +223,7 @@
 ```bash
 make build
 TOKEN=dp-...   # devproxy token 生成
+chmod 600 /tmp/devproxy-test.toml
 devproxy check -config /tmp/devproxy-test.toml
 devproxy run   -config /tmp/devproxy-test.toml
 
@@ -266,8 +268,8 @@ curl -i "http://127.0.0.1:8080/<deleted-token>/https://raw.githubusercontent.com
 ### 反向代理链路
 
 - nginx 文件域名配置 `merge_slashes off`；`curl -v` 确认 `https://` 原样到达。
-- 两个域名的访问日志关闭或脱敏。
-- `client_max_body_size`、`proxy_buffering off`、长 `proxy_read_timeout` 生效。
+- 两个域名的访问日志和错误日志关闭或脱敏。
+- `client_max_body_size`、`proxy_buffering off`、300s 空闲超时生效。
 - `docker pull ghcr.example.com/<token>/<owner>/<image>:tag` 走 TLS 完成 `/v2/`、manifest、blob、tags 分页。
 - 大层下载中途断开/恢复，确认 Range 与 Lease 释放。
 

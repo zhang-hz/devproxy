@@ -233,8 +233,8 @@ Registry 错误使用 Docker Distribution JSON 结构：
 - 与文件入口共享同一 token 的 QPS、日请求、日字节、并发与全局并发。
 - 顺序：全局并发 → 单 token 并发 → QPS → 日请求/日字节余额。
 - Docker 拉取拆成多个请求，每个请求独立计入；大层下载按实际写出字节计入。
-- 收到上游响应头后，GET 且 `Content-Length` 已知时预检日字节额度；超过则 429、关闭 upstream body、释放 Lease。
-- 未知长度允许单请求有限超出；后续请求被拒绝。
+- 收到上游响应头后，GET 且 `Content-Length` 已知时原子预留日字节额度；超过则 429、关闭 upstream body、释放 Lease；未知长度按块预留，额度耗尽立即中断流。
+- 未知长度按块原子预留；额度耗尽立即中断流，后续请求被拒绝。
 
 ## 兼容性
 

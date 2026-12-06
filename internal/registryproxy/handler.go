@@ -177,11 +177,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	upstreamCtx, cancelUpstream := context.WithTimeout(r.Context(), httpx.UpstreamTimeout)
+	defer cancelUpstream()
 	upstreamURL := "https://ghcr.io" + req.UpstreamPath
 	if req.RawQuery != "" {
 		upstreamURL += "?" + req.RawQuery
 	}
-	resp, err := h.doUpstream(r, upstreamURL, token)
+	resp, err := h.doUpstream(upstreamCtx, r, upstreamURL, token)
 	if err != nil {
 		if r.Context().Err() != nil {
 			logStatus = 499
@@ -214,7 +216,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			errKind = "token_broker"
 			return
 		}
-		resp, err = h.doUpstream(r, upstreamURL, token)
+		resp, err = h.doUpstream(upstreamCtx, r, upstreamURL, token)
 		if err != nil {
 			if r.Context().Err() != nil {
 				logStatus = 499
@@ -242,11 +244,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	if r.Method == http.MethodGet && resp.ContentLength >= 0 && !lease.AllowContentLength(resp.ContentLength) {
-		errKind = "limit_daily_bytes"
-		setRetryAfter(rec, lease.RetryAfterDaily())
-		httpx.WriteRegistryError(rec, id, http.StatusTooManyRequests, "TOOMANYREQUESTS", "daily byte quota exceeded")
-		return
+	var reserved int64
+	hasBody := r.Method == http.MethodGet && resp.StatusCode != http.StatusNotModified &&
+		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusResetContent
+	if hasBody && resp.ContentLength > 0 {
+		if !lease.ReserveBytes(resp.ContentLength) {
+			errKind = "limit_daily_bytes"
+			setRetryAfter(rec, lease.RetryAfterDaily())
+			httpx.WriteRegistryError(rec, id, http.StatusTooManyRequests, "TOOMANYREQUESTS", "daily byte quota exceeded")
+			return
+		}
+		reserved = resp.ContentLength
 	}
 
 	httpx.CopyRegistryHeaders(rec.Header(), resp.Header)
@@ -256,26 +264,40 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, link := range links {
 		rec.Header().Add("Link", link)
 	}
+	httpx.SetWriteDeadline(rec, httpx.WriteIdleTimeout)
+	defer httpx.ClearWriteDeadline(rec)
 	rec.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead || resp.StatusCode == http.StatusNotModified ||
-		resp.StatusCode == http.StatusNoContent {
+	if !hasBody {
 		return
 	}
+	var writer io.Writer = httpx.DeadlineWriter{W: rec, Timeout: httpx.WriteIdleTimeout}
+	if resp.ContentLength < 0 {
+		writer = &limiter.QuotaWriter{W: writer, Lease: lease}
+	}
 	buf := make([]byte, 32*1024)
-	n, copyErr := io.CopyBuffer(rec, resp.Body, buf)
-	lease.AddBytes(n)
+	n, copyErr := io.CopyBuffer(writer, resp.Body, buf)
+	if reserved > n {
+		lease.RefundBytes(reserved - n)
+	}
 	if copyErr != nil {
 		if r.Context().Err() != nil || errors.Is(copyErr, context.Canceled) {
 			logStatus = 499
 			return
 		}
-		errKind = "stream"
+		switch {
+		case errors.Is(copyErr, limiter.ErrDailyBytes):
+			errKind = "limit_daily_bytes"
+		case errors.Is(copyErr, context.DeadlineExceeded):
+			errKind = "upstream_timeout"
+		default:
+			errKind = "stream"
+		}
 		h.log.Warn("stream error", "entry", "registry", "request_id", id, "error", copyErr)
 	}
 }
 
-func (h *Handler) doUpstream(r *http.Request, target, token string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
+func (h *Handler) doUpstream(ctx context.Context, r *http.Request, target, token string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, r.Method, target, nil)
 	if err != nil {
 		return nil, err
 	}

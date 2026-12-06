@@ -59,6 +59,7 @@ Docker / Podman / crane / skopeo
 | 文件客户端 | 用 token 构造文件 URL，发起 `GET`/`HEAD`，处理最终响应与重试 | 不直接访问被墙的上游；不持有 GHCR 凭证 |
 | Docker/OCI 客户端 | 用镜像引用 `ghcr.example.com/<token>/<owner>/<image>:tag` 发起标准 Registry V2 请求，校验 digest | 不参与 GHCR 认证挑战；不直接访问 ghcr.io |
 | 反向代理 | 两个域名的 TLS 终止、公网边界、访问日志；按域名转发到对应回环端口 | 不承载 token 校验、规则授权、Registry 认证或内容缓存 |
+| 应用粗粒度限速 | 固定 100 req/s/IP、burst 200 的进程内令牌桶 | 不是 token 配额，不能替代边缘限速 |
 | 文件路由 | 保留路由、方法限制、token 提取、文件 URL 解析与站点改写、响应头处理 | 不读取大响应体到内存；不做内容渲染 |
 | Registry 路由 | `/v2/` 探测、token/仓库/操作路径解析、Registry 头处理、tags `Link` 重写 | 不实现 push/upload/catalog；不缓存 manifest/blob |
 | Token broker | 按仓库获取、缓存、刷新 GHCR bearer token；单飞请求 | 不向客户端暴露 token；不持久化；不获取 PAT |
@@ -97,7 +98,7 @@ Docker / Podman / crane / skopeo
 7. 目标检查：scheme 与端口必须在允许集合中；host 为 `ghcr.io` 时直接返回 403（GHCR 只走 Registry 入口）；userinfo 已在解析阶段拒绝。
 8. 配额准入：全局并发 → 单 token 并发 → QPS → 日请求/日字节余额；拒绝时释放并发信号量并返回 429。
 9. 构造上游请求：只发送允许的请求头，`Accept-Encoding: identity`，使用 devproxy 自己的 User-Agent；不转发客户端 Cookie、Authorization、Referer、X-Forwarded-* 或请求体。
-10. 上游响应到达后，若方法为 `GET`、`Content-Length` 已知且会超过当日剩余字节额度，关闭响应并返回 429；否则写响应头、流式复制响应体，按实际写出字节累加日计数。
+10. 上游响应到达后，若方法为 `GET`、`Content-Length` 已知且会超过当日剩余字节额度，关闭响应并返回 429；已知长度会先原子预留额度，未知长度按块原子预留。写响应头后流式复制，额度耗尽即中断流。
 11. 请求结束（成功、失败或客户端断开）时释放并发信号量；记录状态、字节数、耗时与错误类别。
 
 ### Registry 拉取
@@ -123,11 +124,11 @@ Docker / Podman / crane / skopeo
 5. `SIGHUP` 触发重新解析；成功则原子替换两个入口共享的快照，失败则保留旧快照并记录错误。
 6. 两个监听地址在热加载时记录告警并忽略，需重启；Registry 公开 origin 可热加载，用于后续 `Link` 重写。
 7. 配额计数与 GHCR token 缓存按 token secret 哈希/仓库键保留，不因热加载清空；进程重启时全部清零。
-8. 启动时若发现配置文件对 group/other 可读、`open=true`、无 token 或无规则，记录安全/配置告警；这些情况不阻止进程启动，但请求会按 401/403 或全局放开语义处理。
+8. 配置文件对其他用户可读或组可写会拒绝启动；`open=true`、无 token、无规则、非回环监听或允许 http 会记录安全/配置告警，这些情况不阻止进程启动，但请求会按 401/403 或全局放开语义处理。
 
 ### 上游传输与重定向
 
-1. 两个入口共用专用 Transport：禁用环境变量代理，TLS 1.2 以上，证书正常校验，连接池复用，响应头超时 30 秒，TLS 握手超时 10 秒；不设置整体响应体超时。
+1. 两个入口共用专用 Transport：禁用环境变量代理，TLS 1.2 以上，证书正常校验，连接池复用，响应头超时 30 秒，TLS 握手超时 10 秒；每次上游请求有 30 分钟总时限，响应写入有 60 秒空闲 deadline。
 2. `DialContext` 的 `Control` 拿到实际拨号 IP，拒绝 loopback、RFC1918、link-local、ULA、CGNAT、multicast、unspecified 等非公网地址，防止 DNS 在预检与拨号之间切换。
 3. 文件入口的 302 由 `http.Client` 跟随，最多 `max_redirects` 跳；每跳重新校验 scheme、端口、userinfo 与 IP，并按重定向策略检查 host。
 4. Registry 入口的上游 host 固定为 `ghcr.io`；blob/manifest 如发生重定向，同样逐跳校验，且不允许被重定向到客户端指定的 host。
@@ -166,7 +167,7 @@ docker pull ghcr.example.com/<token>/<owner>/<image>:tag
 - Registry 入口的 `GET /v2/` 返回 200、`Content-Type: application/json`、`Docker-Distribution-Api-Version: registry/2.0` 与 `{}`；不要求 token，不访问上游。
 - 两个入口都使用自定义根 handler；不使用 `http.ServeMux` 匹配根路径，避免清理重复斜杠并 301，破坏文件入口的完整 URL 形式。
 - 文件域名的反向代理必须保留重复斜杠（例如 nginx 的 `merge_slashes off`）；应用同时接受被折叠的 `https:/` 形式，但上游 path 内的 `//` 仍可能被前置代理归并。
-- 两个域名的反向代理访问日志必须关闭或脱敏，因为文件 token 与 Docker 仓库首段 token 都会出现在路径中。
+- 两个域名的反向代理访问日志和错误日志必须关闭或脱敏，因为文件 token 与 Docker 仓库首段 token 都会出现在路径中。
 
 ### 文件 URL 解析与站点改写
 
@@ -256,7 +257,7 @@ Registry 入口只暴露拉取所需的操作：
 - 条件请求头透传，`ETag`/`Last-Modified`/`Cache-Control` 回传；系统自身不缓存，也不注入自己的缓存策略。
 - Docker 多架构拉取会先取 index、再取子 manifest、再取 layers；每一步都是独立请求，分别经过鉴权、规则与配额。
 - 客户端断开时取消上游请求上下文，关闭 body，释放并发信号量；上游读取错误在已写响应头后无法改写状态码，只记录失败并结束流。
-- 响应头已写出后再发生配额超限不会回滚已发送字节；日字节计数按实际写出量累加。
+- 响应头已写出后再发生配额超限不会回滚已发送字节；未知长度流会在额度耗尽时立即中断，日字节计数按实际写出量累加。
 
 ### 限流与配额
 
@@ -266,7 +267,7 @@ Registry 入口只暴露拉取所需的操作：
 - 两个入口使用同一配额器与同一 token 键；Docker pull 的多个请求与文件请求共享 QPS、日请求、日字节与并发额度。
 - 准入顺序：全局并发 → 单 token 并发 → QPS → 日请求/日字节余额。任一步失败释放已获取的并发信号量。
 - 429 带 `Retry-After`：QPS/并发为 1 秒；日配额为距下一个本地零点的秒数。
-- 若 `GET` 请求的上游给出 `Content-Length` 且已用字节加该长度超过日额度，在写响应头前返回 429；未知长度时允许单请求有限超出，后续请求被拒绝。
+- 若 `GET` 请求的上游给出 `Content-Length` 且已用字节加该长度超过日额度，在写响应头前返回 429；未知长度时按实际块原子预留，额度耗尽立即中断流。
 - 计数只在内存；`SIGHUP` 按 token secret 哈希保留计数，进程重启清零。没有后台清理任务，日切换在请求路径上惰性完成。
 
 ### 日志与可观测
@@ -288,7 +289,7 @@ Registry 入口只暴露拉取所需的操作：
 - 在途请求不因配置删除 token 而中止；其后续重定向仍使用同一快照的重定向策略与资源约束。
 - 文件请求的 token 只从首个路径段解释；Registry 请求的 token 只从 `/v2/` 后首段解释；两者不交叉回退。
 - Registry 仓库路径映射是确定性的：剥离 token 后，上游 path 与客户端 `/v2/` 之后的剩余 path 相同；代理不解析或改写 manifest/blob 内容。
-- 上游响应流与请求上下文绑定；客户端断开、超时或写失败都会关闭上游 body 并释放信号量。
+- 上游响应流与请求上下文绑定；客户端断开、30 分钟上游总时限、60 秒写空闲超时或写失败都会关闭上游 body 并释放信号量。
 - 重定向跳数有界；SSRF 检查发生在每次实际拨号，而不是只检查初始 host。
 - 规则匹配与站点改写是纯函数，不读取可变全局状态；Registry `Link` 重写只使用配置的公开 origin。
 - 系统无持久写入，因此不存在跨进程锁、数据库事务或崩溃恢复问题；重启后的唯一状态是新配置与空计数/空 token 缓存。
@@ -329,7 +330,7 @@ Registry 入口只暴露拉取所需的操作：
 
 ## 技术边界
 
-- Go 1.22+；标准库 + TOML 解析库；`CGO_ENABLED=0`；单二进制。
+- Go 1.27+；标准库 + TOML 解析库；`CGO_ENABLED=0`；单二进制。
 - 一份 TOML、两个回环监听端口、两个独立路由；外部反向代理按两个域名分别转发并终止 TLS。
 - 文件入口支持 GitHub/GitLab.com/Codeberg/Gitea.com 自动改写与通用 HTTP(S) 文件（`ghcr.io` 除外）；Registry 入口固定 GHCR。
 - Registry 只支持公开镜像拉取；不支持 push/delete/catalog/uploads/私有仓库/PAT/其他 OCI registry。

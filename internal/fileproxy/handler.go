@@ -171,7 +171,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer lease.Release()
 
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, target.URLString(), nil)
+	upstreamCtx, cancelUpstream := context.WithTimeout(r.Context(), httpx.UpstreamTimeout)
+	defer cancelUpstream()
+	req, err := http.NewRequestWithContext(upstreamCtx, r.Method, target.URLString(), nil)
 	if err != nil {
 		errKind = "request"
 		httpx.WriteFileError(rec, id, http.StatusInternalServerError, "internal error")
@@ -201,29 +203,49 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	if r.Method == http.MethodGet && resp.ContentLength >= 0 && !lease.AllowContentLength(resp.ContentLength) {
-		errKind = "limit_daily_bytes"
-		setRetryAfter(rec, lease.RetryAfterDaily())
-		httpx.WriteFileError(rec, id, http.StatusTooManyRequests, "daily byte quota exceeded")
-		return
+	var reserved int64
+	hasBody := r.Method == http.MethodGet && resp.StatusCode != http.StatusNotModified &&
+		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusResetContent
+	if hasBody && resp.ContentLength > 0 {
+		if !lease.ReserveBytes(resp.ContentLength) {
+			errKind = "limit_daily_bytes"
+			setRetryAfter(rec, lease.RetryAfterDaily())
+			httpx.WriteFileError(rec, id, http.StatusTooManyRequests, "daily byte quota exceeded")
+			return
+		}
+		reserved = resp.ContentLength
 	}
 
 	httpx.CopyFileHeaders(rec.Header(), resp.Header)
 	httpx.SecurityHeaders(rec.Header(), id)
+	httpx.SetWriteDeadline(rec, httpx.WriteIdleTimeout)
+	defer httpx.ClearWriteDeadline(rec)
 	rec.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead || resp.StatusCode == http.StatusNotModified ||
-		resp.StatusCode == http.StatusNoContent {
+	if !hasBody {
 		return
 	}
+	var writer io.Writer = httpx.DeadlineWriter{W: rec, Timeout: httpx.WriteIdleTimeout}
+	if resp.ContentLength < 0 {
+		writer = &limiter.QuotaWriter{W: writer, Lease: lease}
+	}
 	buf := make([]byte, 32*1024)
-	n, copyErr := io.CopyBuffer(rec, resp.Body, buf)
-	lease.AddBytes(n)
+	n, copyErr := io.CopyBuffer(writer, resp.Body, buf)
+	if reserved > n {
+		lease.RefundBytes(reserved - n)
+	}
 	if copyErr != nil {
 		if r.Context().Err() != nil || errors.Is(copyErr, context.Canceled) {
 			logStatus = 499
 			return
 		}
-		errKind = "stream"
+		switch {
+		case errors.Is(copyErr, limiter.ErrDailyBytes):
+			errKind = "limit_daily_bytes"
+		case errors.Is(copyErr, context.DeadlineExceeded):
+			errKind = "upstream_timeout"
+		default:
+			errKind = "stream"
+		}
 		h.log.Warn("stream error", "entry", "files", "request_id", id, "error", copyErr)
 	}
 }

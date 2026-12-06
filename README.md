@@ -25,7 +25,7 @@ docker pull ghcr.example.com/<token>/astral-sh/uv:latest
 
 ## 构建
 
-需要 Go 1.22+。
+需要 Go 1.27+。
 
 ```bash
 make build      # CGO_ENABLED=0，产出 bin/devproxy
@@ -85,14 +85,14 @@ curl -i http://127.0.0.1:8081/v2/
 
 - 两个域名分别终结 TLS 并转发到对应回环端口。
 - 文件域名的反向代理必须关闭路径归并（nginx `merge_slashes off`），否则 `https://` 会被折叠。
-- 两个域名的访问日志必须关闭或脱敏：文件 token 与 Docker 仓库路径都包含 bearer token。
+- 两个域名的访问日志和错误日志必须关闭或脱敏：文件 token 与 Docker 仓库路径都包含 bearer token。
 - `registry_public_url` 必须与 Registry 外部域名一致，用于 tags 分页 `Link` 重写。
 - 不暴露 8080/8081；防火墙只开放 443。
 - 只使用 HTTPS registry；Docker 默认不接受明文 HTTP registry。
 
 ## 安全边界
 
-- token 是 bearer 凭证，会出现在 URL、Docker 命令、CI 日志和反向代理访问日志中；请轮换并把访问日志关闭或脱敏。
+- token 是 bearer 凭证，会出现在 URL、Docker 命令、CI 日志和反向代理访问日志中；请轮换并把访问日志和错误日志关闭或脱敏。
 - 应用日志只记录 token 名称与规范化后的上游路径，不记录 token、GHCR token、完整代理 URL 或 query。
 - 文件入口拒绝 `ghcr.io`；Registry 入口固定 `ghcr.io:443`。SSRF、DNS rebinding、路径穿越、重定向绕过和响应头污染均由服务端校验。
 - 代理内容附加 `CSP: sandbox`、`nosniff`、`no-referrer`；上游 `Set-Cookie`、HSTS、`Alt-Svc`、`WWW-Authenticate` 被剥离。

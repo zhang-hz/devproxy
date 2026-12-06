@@ -146,10 +146,10 @@ func Load(path string) (*Loaded, error) {
 		cfg.QuotaTimezone = "Asia/Shanghai"
 	}
 
-	warnings := []string{}
-	if info.Mode().Perm()&0o077 != 0 {
-		warnings = append(warnings, fmt.Sprintf("config file is readable by group/other (mode %04o)", info.Mode().Perm()))
+	if perm := info.Mode().Perm(); perm&0o007 != 0 || perm&0o030 != 0 {
+		return nil, fmt.Errorf("config file permissions must be 0600 or 0640 (got %04o)", perm)
 	}
+	warnings := []string{}
 	snap, err := build(&cfg, &warnings)
 	if err != nil {
 		return nil, err
@@ -442,6 +442,22 @@ func (s *Snapshot) MatchRules(host, path string) bool {
 		return false
 	}
 	return rules.Match(s.Rules, host, path)
+}
+
+// RedirectPathAllowed re-checks path rules for a redirect target that is
+// already covered by an enabled rule. Hosts without rules (for example
+// GitHub's object CDN) remain governed by the redirect host policy.
+func (s *Snapshot) RedirectPathAllowed(host, path string) bool {
+	if s == nil || s.Open {
+		return true
+	}
+	if !rules.HasHost(s.Rules, host) {
+		return true
+	}
+	if path == "" {
+		path = "/"
+	}
+	return s.MatchRules(host, path)
 }
 
 func (s *Snapshot) IsSchemeAllowed(scheme string) bool {

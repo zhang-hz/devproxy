@@ -41,7 +41,7 @@
 | 认证挑战把客户端引向 ghcr.io | 剥离 `WWW-Authenticate`；`/v2/` 直接 200；token 由代理注入 |
 | 响应头污染 | 响应头白名单；剥离 `Set-Cookie`、HSTS、`Alt-Svc`、`WWW-Authenticate`、hop-by-hop |
 | 错误信息泄漏 | 文件错误纯文本、Registry 错误 JSON；不包含 token、query、上游内部细节 |
-| 资源耗尽 | QPS、日请求、日字节、单 token/全局并发；token 缓存有界；无内容缓存；请求体不读取 |
+| 资源耗尽 | QPS、日请求、日字节、单 token/全局并发；固定 100 req/s/IP 粗粒度限速；token 缓存有界；无内容缓存；请求体不读取 |
 | 配置泄漏 | 0600/0640；启动告警；不进版本库/镜像/日志 |
 | 反代日志泄漏 | 两个域名都关闭或脱敏；README/部署文档强制说明 |
 | 上游内容攻击代理域 | 代理域无管理面；CSP sandbox；不执行内容；不缓存 |
@@ -101,10 +101,10 @@
 
 ## 配置与部署安全
 
-- 配置文件 `0600`/`0640`，属主为服务账号；启动检查 group/other 可读并告警。
+- 配置文件 `0600`/`0640`，属主为服务账号；拒绝其他用户可读或组可写的配置文件，组只读允许。
 - 两个监听地址默认回环；非回环告警。外部 nginx/Caddy 终止 TLS。
 - 两个域名分别映射两个端口；文件域名反向代理保留重复斜杠（`merge_slashes off`）。
-- 两个域名的访问日志必须关闭或脱敏；应用日志只写 token 名称。
+- 两个域名的访问日志和错误日志必须关闭或脱敏；应用日志只写 token 名称。
 - systemd 以非 root、只读文件系统、`NoNewPrivileges`、`ProtectSystem=strict`、`PrivateTmp` 等加固。
 - 防火墙只暴露 443；不暴露两个回环端口。
 - 不运行 Docker daemon/containerd；不内置 TLS/ACME。
@@ -135,5 +135,5 @@
 - 文件入口初始/重定向 `ghcr.io` 被拒；Registry 入口只能到 `ghcr.io`。
 - GHCR token 不出现在客户端响应、应用日志、错误体；`WWW-Authenticate` 不透传。
 - `Set-Cookie`/HSTS/`Alt-Svc` 被剥离；CSP/nosniff/no-referrer 存在。
-- 两个域名的反向代理访问日志关闭或脱敏；应用日志不含 token/query。
+- 两个域名的反向代理访问日志和错误日志关闭或脱敏；应用日志不含 token/query。
 - 配额/并发/缓存边界符合设计；重启后计数与 token 缓存清空。

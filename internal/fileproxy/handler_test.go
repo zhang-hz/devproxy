@@ -312,3 +312,22 @@ func TestClientAbortLogs499(t *testing.T) {
 		t.Fatalf("abort wrote body: %q", rec.Body.String())
 	}
 }
+
+func TestUnknownLengthQuotaStopsStream(t *testing.T) {
+	snap := loadSnapshot(t, "daily_bytes = 5")
+	doer := &fakeDoer{resp: &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"application/octet-stream"}},
+		Body:          io.NopCloser(strings.NewReader("0123456789")),
+		ContentLength: -1,
+	}}
+	h, logs := newHandler(t, snap, doer)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/https://raw.githubusercontent.com/o/r/main/a", ""))
+	if rec.Code != http.StatusOK || rec.Body.Len() != 5 {
+		t.Fatalf("unknown length quota = %d %q", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), `"error":"limit_daily_bytes"`) {
+		t.Fatalf("quota error not logged: %s", logs.String())
+	}
+}

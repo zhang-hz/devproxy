@@ -88,7 +88,7 @@ CLI / main
 ### 网络边界（netguard）
 
 - 负责构造并持有上游 `http.Transport` 与 `http.Client`：
-  - `Proxy: nil`；TLS 1.2+；证书正常校验；连接池复用；响应头超时 30 秒；TLS 握手超时 10 秒；空闲连接 90 秒；`MaxIdleConns` 100、每 host 16；不设置整体响应体超时。
+  - `Proxy: nil`；TLS 1.2+；证书正常校验；连接池复用；响应头超时 30 秒；TLS 握手超时 10 秒；空闲连接 90 秒；`MaxIdleConns` 100、每 host 16；每次上游请求总时限 30 分钟；响应写空闲 deadline 60 秒。
   - `DialContext` 的 `Control` 校验实际 IP，拒绝 loopback、私网、link-local、ULA、CGNAT、multicast、unspecified 等非公网地址。
 - 负责重定向 `CheckRedirect`：最大跳数；逐跳校验 scheme/端口/userinfo/IP；文件入口禁止 `ghcr.io`；删除 `Referer`/Cookie/Authorization；保留 `Range` 等安全头。
 - 负责把请求/响应头按白名单清洗；具体头表见两个入口文档。
@@ -103,7 +103,7 @@ CLI / main
 - 全局持有非阻塞并发信号量。
 - `Admit` 顺序：全局并发 → 单 token 并发 → QPS → 日请求/日字节余额。失败时释放已取得的信号量并返回可映射为 429 的决定。
 - 成功返回 `Lease`；`Lease.Release()` 幂等，`Lease.AddBytes(n)` 在响应结束时累加实际写出字节。
-- 日字节的 `Content-Length` 预检由 handler 在收到上游响应头后调用 `Lease.AllowContentLength(n)`；HEAD 不预检。
+- 日字节由 handler 在写响应头前调用 `Lease.ReserveBytes(n)` 原子预留已知长度；未知长度使用 `QuotaWriter` 按块预留，额度耗尽立即中断；HEAD 不预检，也不计字节。
 - 计数只在内存；`SIGHUP` 保留，重启清零。并发下允许有限超额，具体边界见 [Registry 入口](registry-entry.md) 与 [文件入口](file-entry.md)。
 
 ### GHCR token broker
@@ -134,7 +134,7 @@ CLI / main
 
 ### 公共 HTTP 与日志
 
-- 两个 `http.Server`：`ReadHeaderTimeout` 10 秒、`IdleTimeout` 120 秒、`MaxHeaderBytes` 1 MiB；不设置 `WriteTimeout`/`ReadTimeout`，以便大文件持续流式传输；GET/HEAD 不读取请求体。宽限期默认 10 秒。
+- 两个 `http.Server`：`ReadHeaderTimeout` 10 秒、`IdleTimeout` 120 秒、`MaxHeaderBytes` 1 MiB；不设置全局 `WriteTimeout`/`ReadTimeout`，响应体使用 60 秒逐次写空闲 deadline，上游请求总时限 30 分钟；GET/HEAD 不读取请求体。宽限期默认 10 秒。
 - 公共头模块：
   - 生成 16 位小写十六进制 request id（8 字节随机）；响应头与日志使用同一值。
   - 设置 `Server`、`X-Request-Id`、`X-Accel-Buffering`。

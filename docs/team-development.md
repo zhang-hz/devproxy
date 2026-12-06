@@ -127,7 +127,7 @@ R=负责执行，A=最终负责，C=需咨询，I=知会。
 | Production | 单 VPS、systemd、最终域名 | 真实 token；仅本地配置；权限 0600/0640 |
 
 - 配置示例与测试夹具只用明显的假值；真实 token 不进仓库、issue、聊天、截图。
-- 两个域名都关闭或脱敏反向代理访问日志；应用日志只写 token 名称。
+- 两个域名都关闭或脱敏反向代理访问日志和错误日志；应用日志只写 token 名称。
 - Staging 与 Production 使用不同 token；域名/证书由 PO 提供。
 - 不运行 Docker daemon/containerd；Registry 验收只运行 Docker/Podman/crane/skopeo 客户端。
 

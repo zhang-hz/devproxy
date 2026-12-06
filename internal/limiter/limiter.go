@@ -1,9 +1,13 @@
 package limiter
 
 import (
+	"errors"
+	"io"
 	"sync"
 	"time"
 )
+
+var ErrDailyBytes = errors.New("daily byte quota exceeded")
 
 type Limits struct {
 	QPS            int
@@ -191,12 +195,76 @@ func (l *Lease) AddBytes(n int64) {
 	defer l.l.mu.Unlock()
 	st := l.l.stateLocked(l.hash)
 	l.l.resetDayLocked(st, l.l.clock.Now())
-	st.bytes += n
+	st.bytes = saturatingAdd(st.bytes, n)
+}
+
+// ReserveBytes atomically reserves n bytes against the daily byte quota. It
+// prevents concurrent responses from all passing a non-reserving precheck.
+func (l *Lease) ReserveBytes(n int64) bool {
+	if l == nil || l.l == nil || n <= 0 {
+		return true
+	}
+	l.l.mu.Lock()
+	defer l.l.mu.Unlock()
+	st := l.l.stateLocked(l.hash)
+	l.l.resetDayLocked(st, l.l.clock.Now())
+	if limit := l.limits.DailyBytes; limit > 0 {
+		if st.bytes > limit || n > limit-st.bytes {
+			return false
+		}
+	}
+	st.bytes = saturatingAdd(st.bytes, n)
+	return true
+}
+
+// ReserveUpTo reserves as many of at most n bytes as fit in the remaining
+// daily byte budget. It is used for streams whose total length is unknown.
+func (l *Lease) ReserveUpTo(n int64) int64 {
+	if l == nil || l.l == nil || n <= 0 {
+		return 0
+	}
+	l.l.mu.Lock()
+	defer l.l.mu.Unlock()
+	st := l.l.stateLocked(l.hash)
+	l.l.resetDayLocked(st, l.l.clock.Now())
+	if limit := l.limits.DailyBytes; limit > 0 {
+		if st.bytes >= limit {
+			return 0
+		}
+		if n > limit-st.bytes {
+			n = limit - st.bytes
+		}
+	}
+	st.bytes = saturatingAdd(st.bytes, n)
+	return n
+}
+
+// RefundBytes returns reserved bytes that were not written to the client.
+func (l *Lease) RefundBytes(n int64) {
+	if l == nil || l.l == nil || n <= 0 {
+		return
+	}
+	l.l.mu.Lock()
+	defer l.l.mu.Unlock()
+	st := l.l.stateLocked(l.hash)
+	if st.bytes >= n {
+		st.bytes -= n
+	} else {
+		st.bytes = 0
+	}
+}
+
+func saturatingAdd(a, b int64) int64 {
+	const maxInt64 = int64(1<<63 - 1)
+	if b > 0 && a > maxInt64-b {
+		return maxInt64
+	}
+	return a + b
 }
 
 // AllowContentLength reports whether a GET body of n bytes fits in the
-// remaining daily byte budget. It does not reserve the bytes; concurrent
-// requests can still overshoot slightly.
+// remaining daily byte budget. It does not reserve bytes; use ReserveBytes
+// before streaming when concurrent requests must not overshoot the quota.
 func (l *Lease) AllowContentLength(n int64) bool {
 	if l == nil || l.l == nil || n < 0 || l.limits.DailyBytes <= 0 {
 		return true
@@ -229,4 +297,35 @@ func (l *Limiter) SetLocation(loc *time.Location) {
 	l.mu.Lock()
 	l.loc = loc
 	l.mu.Unlock()
+}
+
+// QuotaWriter reserves each write against the daily byte quota before sending
+// it. ReserveBytes is atomic, so concurrent streams cannot overshoot the
+// configured daily byte limit. On a short write, the unused reservation is
+// refunded.
+type QuotaWriter struct {
+	W     io.Writer
+	Lease *Lease
+}
+
+func (q *QuotaWriter) Write(p []byte) (int, error) {
+	if q == nil || q.W == nil || q.Lease == nil {
+		return 0, ErrDailyBytes
+	}
+	allowed := q.Lease.ReserveUpTo(int64(len(p)))
+	if allowed <= 0 {
+		return 0, ErrDailyBytes
+	}
+	n, err := q.W.Write(p[:allowed])
+	if int64(n) < allowed {
+		q.Lease.RefundBytes(allowed - int64(n))
+	}
+	if err == nil && int64(n) < int64(len(p)) {
+		if int64(n) < allowed {
+			err = io.ErrShortWrite
+		} else {
+			err = ErrDailyBytes
+		}
+	}
+	return n, err
 }
