@@ -16,32 +16,39 @@ import (
 	"time"
 
 	"devproxy/internal/config"
+	"devproxy/internal/ghcdn"
 	"devproxy/internal/httpx"
 	"devproxy/internal/limiter"
 	"devproxy/internal/netguard"
 	"devproxy/internal/rewrite"
+	"devproxy/internal/rules"
 )
 
 type Provider interface {
 	Snapshot() *config.Snapshot
 }
 
-type Handler struct {
-	provider Provider
-	limiter  *limiter.Limiter
-	client   httpx.Doer
-	log      *slog.Logger
-	version  string
+type GHResolver interface {
+	Resolve(ctx context.Context, owner, repo, selector string) (string, error)
 }
 
-func New(provider Provider, lim *limiter.Limiter, client httpx.Doer, log *slog.Logger, version string) *Handler {
+type Handler struct {
+	provider   Provider
+	limiter    *limiter.Limiter
+	client     httpx.Doer
+	ghResolver GHResolver
+	log        *slog.Logger
+	version    string
+}
+
+func New(provider Provider, lim *limiter.Limiter, client httpx.Doer, ghResolver GHResolver, log *slog.Logger, version string) *Handler {
 	if log == nil {
 		log = slog.Default()
 	}
 	if version == "" {
 		version = "dev"
 	}
-	return &Handler{provider: provider, limiter: lim, client: client, log: log, version: version}
+	return &Handler{provider: provider, limiter: lim, client: client, ghResolver: ghResolver, log: log, version: version}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -141,7 +148,56 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := rewrite.Parse(rest, r.URL.RawQuery, snap.AllowedSchemes, snap.AllowedPorts)
+	var target *rewrite.Target
+	var err error
+	if strings.HasPrefix(rest, "gh/") {
+		var ghReq *ghcdn.Request
+		ghReq, err = ghcdn.Parse(rest, r.URL.RawQuery)
+		if err != nil {
+			errKind = "gh_invalid"
+			if errors.Is(err, ghcdn.ErrTooLong) {
+				httpx.WriteFileError(rec, id, http.StatusRequestURITooLong, "github path too long")
+			} else {
+				httpx.WriteFileError(rec, id, http.StatusBadRequest, "invalid github path")
+			}
+			return
+		}
+		if !snap.Open && !rules.HasHost(snap.Rules, "raw.githubusercontent.com") {
+			errKind = "rule_denied"
+			httpx.WriteFileError(rec, id, http.StatusForbidden, "target not allowed")
+			return
+		}
+		if h.ghResolver == nil {
+			errKind = "gh_unavailable"
+			httpx.WriteFileError(rec, id, http.StatusServiceUnavailable, "github resolver unavailable")
+			return
+		}
+		ref, resolveErr := h.ghResolver.Resolve(r.Context(), ghReq.Owner, ghReq.Repo, ghReq.Version)
+		if resolveErr != nil {
+			if r.Context().Err() != nil {
+				logStatus = 499
+				return
+			}
+			errKind = "gh_resolve"
+			switch {
+			case errors.Is(resolveErr, ghcdn.ErrTooLong):
+				httpx.WriteFileError(rec, id, http.StatusRequestURITooLong, "github path too long")
+			case errors.Is(resolveErr, ghcdn.ErrInvalid):
+				httpx.WriteFileError(rec, id, http.StatusBadRequest, "invalid github path")
+			case errors.Is(resolveErr, ghcdn.ErrNotFound):
+				httpx.WriteFileError(rec, id, http.StatusNotFound, "github repository or version not found")
+			case errors.Is(resolveErr, ghcdn.ErrRateLimit):
+				setRetryAfter(rec, time.Minute)
+				httpx.WriteFileError(rec, id, http.StatusTooManyRequests, "github metadata rate limited")
+			default:
+				httpx.WriteFileError(rec, id, http.StatusBadGateway, "github metadata upstream error")
+			}
+			return
+		}
+		target, err = rewrite.Parse(ghReq.RawURL(ref), r.URL.RawQuery, snap.AllowedSchemes, snap.AllowedPorts)
+	} else {
+		target, err = rewrite.Parse(rest, r.URL.RawQuery, snap.AllowedSchemes, snap.AllowedPorts)
+	}
 	if err != nil {
 		errKind = "invalid_url"
 		switch {

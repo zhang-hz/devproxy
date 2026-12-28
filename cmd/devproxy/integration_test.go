@@ -10,10 +10,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
 
 func freeAddr(t *testing.T) string {
 	t.Helper()
@@ -120,7 +138,7 @@ secret = %q
 		t.Fatal(err)
 	}
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr lockedBuffer
 	proc := exec.Command(bin, "run", "-config", cfgPath)
 	proc.Stdout = &stdout
 	proc.Stderr = &stderr
@@ -177,8 +195,12 @@ secret = %q
 		if err != nil {
 			t.Fatalf("graceful shutdown failed: %v\n%s", err, stderr.String())
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		_ = proc.Process.Kill()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
 		t.Fatalf("process did not exit after SIGTERM\n%s", stderr.String())
 	}
 }

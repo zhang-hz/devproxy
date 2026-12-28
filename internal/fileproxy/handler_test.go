@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"devproxy/internal/config"
+	"devproxy/internal/ghcdn"
 	"devproxy/internal/limiter"
 	"devproxy/internal/netguard"
 )
@@ -72,7 +73,7 @@ func newHandler(t *testing.T, snap *config.Snapshot, doer *fakeDoer) (*Handler, 
 	t.Helper()
 	var buf bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&buf, nil))
-	return New(testProvider{snap: snap}, limiter.New(time.UTC), doer, log, "test"), &buf
+	return New(testProvider{snap: snap}, limiter.New(time.UTC), doer, nil, log, "test"), &buf
 }
 
 func request(method, target, query string) *http.Request {
@@ -329,5 +330,115 @@ func TestUnknownLengthQuotaStopsStream(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"error":"limit_daily_bytes"`) {
 		t.Fatalf("quota error not logged: %s", logs.String())
+	}
+}
+
+type fakeGHResolver struct {
+	calls       int
+	owner, repo string
+	selector    string
+	result      string
+	err         error
+}
+
+func (f *fakeGHResolver) Resolve(_ context.Context, owner, repo, selector string) (string, error) {
+	f.calls++
+	f.owner, f.repo, f.selector = owner, repo, selector
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.result, nil
+}
+
+func newGHHandler(t *testing.T, snap *config.Snapshot, doer *fakeDoer, resolver GHResolver) *Handler {
+	t.Helper()
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	return New(testProvider{snap: snap}, limiter.New(time.UTC), doer, resolver, log, "test")
+}
+
+func TestGHRouteResolution(t *testing.T) {
+	snap := loadSnapshot(t, "")
+	caseData := []struct {
+		path     string
+		selector string
+		ref      string
+		rawPath  string
+	}{
+		{"/" + tokenSecret + "/gh/jquery/jquery@3.6.4/dist/jquery.min.js", "3.6.4", "v3.6.4", "/jquery/jquery/v3.6.4/dist/jquery.min.js"},
+		{"/" + tokenSecret + "/gh/jquery/jquery@latest/dist/jquery.min.js", "latest", "4.1.0", "/jquery/jquery/4.1.0/dist/jquery.min.js"},
+		{"/" + tokenSecret + "/gh/jquery/jquery/dist/jquery.min.js", "", "4.1.0", "/jquery/jquery/4.1.0/dist/jquery.min.js"},
+		{"/" + tokenSecret + "/gh/jquery/jquery@3.6/dist/jquery.min.js", "3.6", "3.6.4", "/jquery/jquery/3.6.4/dist/jquery.min.js"},
+	}
+	for _, tc := range caseData {
+		resolver := &fakeGHResolver{result: tc.ref}
+		doer := &fakeDoer{resp: response(http.StatusOK, "jquery", nil)}
+		h := newGHHandler(t, snap, doer, resolver)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(http.MethodGet, tc.path, "x=1"))
+		if rec.Code != http.StatusOK || rec.Body.String() != "jquery" {
+			t.Fatalf("%s => %d %q", tc.path, rec.Code, rec.Body.String())
+		}
+		if resolver.calls != 1 || resolver.owner != "jquery" || resolver.repo != "jquery" || resolver.selector != tc.selector {
+			t.Fatalf("resolver calls=%d owner=%q repo=%q selector=%q", resolver.calls, resolver.owner, resolver.repo, resolver.selector)
+		}
+		if doer.req == nil || doer.req.URL.Host != "raw.githubusercontent.com" || doer.req.URL.Path != tc.rawPath {
+			t.Fatalf("upstream = %v", doer.req)
+		}
+		if doer.req.URL.RawQuery != "x=1" {
+			t.Fatalf("query = %q", doer.req.URL.RawQuery)
+		}
+	}
+}
+
+func TestGHRouteRuleAndErrors(t *testing.T) {
+	doer := &fakeDoer{resp: response(http.StatusOK, "ok", nil)}
+	resolver := &fakeGHResolver{result: "4.1.0"}
+	noRules := loadSnapshot(t, "")
+	noRules.Rules = nil
+	h := newGHHandler(t, noRules, doer, resolver)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/jquery/jquery@latest/dist/jquery.min.js", ""))
+	if rec.Code != http.StatusForbidden || resolver.calls != 0 {
+		t.Fatalf("no raw rule = %d resolver calls=%d", rec.Code, resolver.calls)
+	}
+
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{ghcdn.ErrNotFound, http.StatusNotFound},
+		{ghcdn.ErrRateLimit, http.StatusTooManyRequests},
+		{ghcdn.ErrUpstream, http.StatusBadGateway},
+	} {
+		resolver := &fakeGHResolver{err: tc.err}
+		h := newGHHandler(t, loadSnapshot(t, ""), doer, resolver)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/jquery/jquery@latest/dist/jquery.min.js", ""))
+		if rec.Code != tc.status {
+			t.Errorf("resolver error %v => %d, want %d", tc.err, rec.Code, tc.status)
+		}
+		if tc.status == http.StatusTooManyRequests && rec.Header().Get("Retry-After") == "" {
+			t.Error("rate limit missing Retry-After")
+		}
+	}
+
+	h = newGHHandler(t, loadSnapshot(t, ""), doer, nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/jquery/jquery@latest/dist/jquery.min.js", ""))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil resolver = %d", rec.Code)
+	}
+
+	for _, path := range []string{
+		"/" + tokenSecret + "/gh/jquery",
+		"/" + tokenSecret + "/gh/jquery/jquery@/dist/x.js",
+		"/" + tokenSecret + "/gh/jquery/jquery@../x.js",
+	} {
+		h := newGHHandler(t, loadSnapshot(t, ""), doer, &fakeGHResolver{result: "1.0.0"})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(http.MethodGet, path, ""))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s => %d, want 400", path, rec.Code)
+		}
 	}
 }

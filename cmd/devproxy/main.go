@@ -16,12 +16,14 @@ import (
 	"os/signal"
 	"regexp"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"devproxy/internal/config"
 	"devproxy/internal/fileproxy"
+	"devproxy/internal/ghcdn"
 	"devproxy/internal/ghcr"
 	"devproxy/internal/httpx"
 	"devproxy/internal/limiter"
@@ -107,6 +109,15 @@ func runCmd(args []string) int {
 	}
 
 	broker := ghcr.NewBroker(registryClient, userAgent(), 512)
+	metadataClient := netguard.New(netguard.Options{
+		AllowedSchemes: map[string]bool{"https": true},
+		AllowedPorts:   map[int]bool{443: true},
+		MaxRedirects:   5,
+		RedirectAllowed: func(from, to *url.URL) bool {
+			return strings.EqualFold(from.Hostname(), to.Hostname())
+		},
+	})
+	ghResolver := ghcdn.NewResolver(metadataClient, userAgent())
 	ipLimiter := httpx.NewIPLimiter(100, 200, 10*time.Minute)
 	clientIP := httpx.TrustedClientIP(func() []netip.Prefix {
 		if cur := provider.Snapshot(); cur != nil {
@@ -120,7 +131,7 @@ func runCmd(args []string) int {
 	registryDeny := func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteRegistryError(w, httpx.RequestID(), http.StatusTooManyRequests, "TOOMANYREQUESTS", "request rate limit exceeded")
 	}
-	fileHandler := ipLimiter.Wrap(fileproxy.New(provider, lim, fileClient, log, version), fileDeny, clientIP)
+	fileHandler := ipLimiter.Wrap(fileproxy.New(provider, lim, fileClient, ghResolver, log, version), fileDeny, clientIP)
 	registryHandler := ipLimiter.Wrap(registryproxy.New(provider, lim, broker, registryClient, log, version), registryDeny, clientIP)
 
 	fileLn, err := net.Listen("tcp", snap.FileListen)

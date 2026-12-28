@@ -94,6 +94,23 @@
 | RW-14 | `ghcr.io` 初始目标 | 403 |
 | RW-15 | 文件入口 `/v2/...` | 404 |
 
+### GitHub 版本路由
+
+| ID | 场景 | 期望 |
+|---|---|---|
+| GH-01 | `gh/<owner>/<repo>@3.6.4/file` | 解析为 raw 精确 tag |
+| GH-02 | `@latest` / 省略版本 | 最高 semver tag |
+| GH-03 | `@3` / `@3.6` | 最高匹配 tag |
+| GH-04 | leading `v` / 预发布 tag | 与 semver 语义一致 |
+| GH-05 | 无 semver tag | 默认分支 HEAD commit |
+| GH-06 | 分支/commit 精确引用 | 原样 raw ref |
+| GH-07 | 无 raw 规则 / 路径规则拒绝 | 403；无 raw host 规则不访问元数据 |
+| GH-08 | 仓库/版本不存在 | 404 |
+| GH-09 | refs 元数据 4xx/5xx/超时 | 404/502 或 429 + `Retry-After` |
+| GH-10 | 元数据缓存 TTL | 5 分钟内不重复请求 |
+| GH-11 | Range/HEAD/query | 普通文件链路语义 |
+| GH-12 | 文件内容 | 不缓存，每次回源 |
+
 ### 规则与授权
 
 | ID | 场景 | 期望 |
@@ -231,6 +248,9 @@ curl -fsS http://127.0.0.1:8080/healthz
 curl -i   "http://127.0.0.1:8080/$TOKEN/https://raw.githubusercontent.com/golang/go/master/README.md"
 curl -I   "http://127.0.0.1:8080/$TOKEN/https://github.com/golang/go/blob/master/README.md"
 curl -i -r 0-99 "http://127.0.0.1:8080/$TOKEN/https://raw.githubusercontent.com/golang/go/master/README.md"
+curl -i   "http://127.0.0.1:8080/$TOKEN/gh/jquery/jquery@3.6.4/dist/jquery.min.js"
+curl -i   "http://127.0.0.1:8080/$TOKEN/gh/jquery/jquery@latest/dist/jquery.min.js"
+curl -i   "http://127.0.0.1:8080/$TOKEN/gh/jquery/jquery/dist/jquery.min.js"
 curl -i   "http://127.0.0.1:8080/$TOKEN/https://ghcr.io/v2/"          # 应 403
 curl -i   "http://127.0.0.1:8080/$TOKEN/https://127.0.0.1/"           # 应 403
 curl -i   "http://127.0.0.1:8080/bad-token/https://raw.githubusercontent.com/"  # 401

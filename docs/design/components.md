@@ -2,7 +2,7 @@
 
 ## 定位
 
-本文把 [系统全景与运行时](../architecture/overview.md) 中的职责落到可实现的组件、类型与并发契约上。系统是单一 Go 进程，内部有两个 `http.Server`、一个共享运行时、一个共享配额器、一个共享 GHCR token broker。本文不重复两个入口的完整 HTTP 契约，文件入口见 [文件入口](file-entry.md)，Registry 入口见 [Registry 入口](registry-entry.md)。
+本文把 [系统全景与运行时](../architecture/overview.md) 中的职责落到可实现的组件、类型与并发契约上。系统是单一 Go 进程，内部有两个 `http.Server`、一个共享运行时、一个共享配额器、一个共享 GHCR token broker 与一个共享 GitHub refs 元数据解析器。本文不重复两个入口的完整 HTTP 契约，文件入口见 [文件入口](file-entry.md)，Registry 入口见 [Registry 入口](registry-entry.md)。
 
 ## 运行时组件图
 
@@ -21,6 +21,7 @@ CLI / main
   │                    Auth · Rewrite · Rules · Limiter · Netguard · Headers · Log
   │                                        │
   │                                        ├── file upstream client
+  │                                        ├── GitHub refs resolver → github.com/info/refs
   │                                        └── GHCR broker → ghcr.io/token
   │
   └── signal loop（SIGHUP / SIGTERM / SIGINT） + graceful shutdown
@@ -36,8 +37,10 @@ CLI / main
 | `Rule` | 名称、host 匹配器、path glob、启停 | 编译后只读；无顺序依赖 |
 | `FileTarget` | scheme、host、port、转义 path、解码 path、raw query、原始 URL、改写来源 | 由文件 URL 解析器创建；经过安全校验后才能进入授权 |
 | `RegistryRequest` | URL token 哈希、repository、operation、reference、raw query | 由 Registry 路径解析器创建；repository 已剥离 token 并校验 |
-| `Lease` | 已获取的全局/单 token 并发、token 哈希、请求开始时间 | 请求结束必须且只能释放一次；字节通过 `AddBytes` 累加 |
+| `Lease` | 已获取的全局/单 token 并发、token 哈希、请求开始时间 | 请求结束必须且只能释放一次；日字节通过原子预留/退款计算 |
 | `GHCRToken` | bearer token 字符串、获取时间 | 只存在 broker 内存；不出现在日志/响应；过期通过 401 刷新 |
+| `GHVersionRequest` | owner、repo、version selector、file path | 由 `gh/` 路径解析器创建；owner/repo/selector 经过严格校验 |
+| `GHRefs` | 语义化 tag 列表、HEAD commit SHA、抓取时间 | 内存缓存 5 分钟；不缓存文件内容；不包含凭证 |
 | `HTTPError` | 状态码、错误类别、可安全输出的消息 | 不包含 token、GHCR token、query 或上游内部细节 |
 
 ## 组件职责
@@ -78,6 +81,16 @@ CLI / main
 - 文件入口在此阶段拒绝 `ghcr.io`（包括初始目标）；该限制先于规则和 `open`。
 - 具体规则见 [文件入口](file-entry.md)。
 
+### GitHub 版本解析（ghcdn）
+
+- 输入：`gh/<owner>/<repo>[@<version>]/<path>` 的 owner、repo、selector、file path。
+- 输出：可放入 `raw.githubusercontent.com` 的 Git ref 或 commit SHA。
+- selector 分类：精确 semver tag（leading `v` 忽略）、`@3`/`@3.6` 范围、`latest`/省略、其他精确 branch/tag/commit。
+- 读取公开仓库的 Git smart HTTP refs；解析 tag 与 HEAD commit，不调用 GitHub REST API、不使用 PAT。
+- 元数据缓存 5 分钟、最多 128 个仓库；不缓存文件内容；`SIGHUP` 不清空，重启清空。
+- `latest`/范围需要元数据；精确非 semver ref 直接透传；无 semver tag 时 `latest` 回退 HEAD。
+- 具体语义与错误映射见 [文件入口](file-entry.md)。
+
 ### 规则与授权
 
 - host 匹配器支持精确 host 与 `*.` 子域；path glob 支持 `*`、`**`、`?`，全路径锚定。
@@ -102,9 +115,9 @@ CLI / main
   - 非阻塞单 token 并发信号量。
 - 全局持有非阻塞并发信号量。
 - `Admit` 顺序：全局并发 → 单 token 并发 → QPS → 日请求/日字节余额。失败时释放已取得的信号量并返回可映射为 429 的决定。
-- 成功返回 `Lease`；`Lease.Release()` 幂等，`Lease.AddBytes(n)` 在响应结束时累加实际写出字节。
+- 成功返回 `Lease`；`Lease.Release()` 幂等；日字节通过原子 `ReserveBytes`/`ReserveUpTo` 预留，按实际写出量退款。
 - 日字节由 handler 在写响应头前调用 `Lease.ReserveBytes(n)` 原子预留已知长度；未知长度使用 `QuotaWriter` 按块预留，额度耗尽立即中断；HEAD 不预检，也不计字节。
-- 计数只在内存；`SIGHUP` 保留，重启清零。并发下允许有限超额，具体边界见 [Registry 入口](registry-entry.md) 与 [文件入口](file-entry.md)。
+- 计数只在内存；`SIGHUP` 保留，重启清零。抢占式边界见 [Registry 入口](registry-entry.md) 与 [文件入口](file-entry.md)。
 
 ### GHCR token broker
 
@@ -120,7 +133,7 @@ CLI / main
 ### 文件入口 handler
 
 - 注册：`GET|HEAD /healthz`、`GET /robots.txt`、`GET|HEAD /<token>/...`。
-- 处理顺序：CIDR 客户端 IP → token → 文件 URL 解析/改写 → 规则/open → 目标安全 → 配额 → 上游 → 响应头/流 → 日志。
+- 处理顺序：CIDR 客户端 IP → token → 文件 URL 解析/`gh/` 版本解析/改写 → 规则/open → 目标安全 → 配额 → 上游 → 响应头/流 → 日志。
 - 拒绝：`/v2/...`、错误方法、`ghcr.io` 目标、userinfo、穿越路径、非法 scheme/端口。
 - 文件错误为纯文本；安全头与 CSP sandbox 由公共头模块添加。
 - 具体见 [文件入口](file-entry.md)。
@@ -203,6 +216,7 @@ CLI / main
 | SSRF 安全拨号、target 校验、重定向 | `internal/netguard` |
 | 配额、令牌桶、日计数、信号量 | `internal/limiter` |
 | GHCR 路径解析、token broker/cache | `internal/ghcr` |
+| GitHub 版本解析、Git refs 元数据缓存 | `internal/ghcdn` |
 | 文件入口 handler | `internal/fileproxy` |
 | Registry 入口 handler | `internal/registryproxy` |
 | 公共响应头、错误结构、request id | `internal/httpx` |

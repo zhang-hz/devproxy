@@ -7,7 +7,7 @@ devproxy 是一个单进程、配置驱动的 HTTP 文件与 OCI 镜像拉取反
 - **文件入口**：`/<token>/https://<upstream>...`，处理 GitHub raw、Release 资产、站点网页到 raw 的改写，以及规则允许的通用 HTTP(S) 文件（`ghcr.io` 除外）。
 - **Registry 入口**：`/v2/<token>/<repository>/...`，实现 GHCR 公开镜像的 OCI/Docker Distribution V2 拉取；代理内部获取并注入 GHCR 匿名 bearer token。
 
-两个入口由外部反向代理按域名映射到同一进程的两个回环端口；它们共享 token 集合、规则、配额、配置快照与 GHCR 认证 token 缓存，但路由、响应头和失败语义各自独立。系统没有管理面、数据库、内容缓存或后台任务。软件概念与边界见 [软件概念](../concept.md)。
+两个入口由外部反向代理按域名映射到同一进程的两个回环端口；它们共享 token 集合、规则、配额、配置快照、GHCR 认证 token 缓存与 GitHub refs 元数据缓存，但路由、响应头和失败语义各自独立。系统没有管理面、数据库、内容缓存或后台任务。软件概念与边界见 [软件概念](../concept.md)。
 
 ## 拓扑
 
@@ -25,7 +25,7 @@ devproxy 是一个单进程、配置驱动的 HTTP 文件与 OCI 镜像拉取反
 │  Registry 路由 /v2/<token>/<repository>/...                      │
 │                                                                 │
 │  共享运行时：配置快照 · token 索引 · 规则 · 配额 ·               │
-│              GHCR bearer token 缓存 · 结构化日志                 │
+│        GHCR bearer token 缓存 · GitHub refs 元数据缓存 · 日志     │
 └─────────────────────────────────────────────────────────────────┘
         ▲  127.0.0.1:8081
         │
@@ -41,7 +41,7 @@ Docker / Podman / crane / skopeo
 
 - 两个外部域名、两个反向代理 server 块、两个回环端口，但只有一个 Go 进程与一份配置文件。
 - 文件域名与 Registry 域名是两个独立 origin；文件内容与 Registry JSON/blob 不共享路径空间。
-- 配置是唯一持久状态；进程不写配置、数据库、内容缓存或请求日志文件。
+- 配置是唯一持久状态；进程不写配置、数据库、内容缓存或请求日志文件；GitHub refs 元数据与配额计数仅在内存。
 - `/healthz` 在两个入口都可用；`/robots.txt` 只在文件入口注册；`/v2/` 只在 Registry 入口注册。
 - 系统不运行 Docker daemon/containerd，也不运行后台刷新任务；GHCR token 在请求路径上懒获取。
 
@@ -60,7 +60,8 @@ Docker / Podman / crane / skopeo
 | Docker/OCI 客户端 | 用镜像引用 `ghcr.example.com/<token>/<owner>/<image>:tag` 发起标准 Registry V2 请求，校验 digest | 不参与 GHCR 认证挑战；不直接访问 ghcr.io |
 | 反向代理 | 两个域名的 TLS 终止、公网边界、访问日志；按域名转发到对应回环端口 | 不承载 token 校验、规则授权、Registry 认证或内容缓存 |
 | 应用粗粒度限速 | 固定 100 req/s/IP、burst 200 的进程内令牌桶 | 不是 token 配额，不能替代边缘限速 |
-| 文件路由 | 保留路由、方法限制、token 提取、文件 URL 解析与站点改写、响应头处理 | 不读取大响应体到内存；不做内容渲染 |
+| 文件路由 | 保留路由、方法限制、token 提取、文件 URL 解析与站点改写、`gh/` 版本路由、响应头处理 | 不读取大响应体到内存；不做内容渲染 |
+| GitHub 版本解析 | 读取公开仓库 Git refs 元数据，解析精确 tag/范围/latest，构造 raw URL | 不使用 PAT/REST API；不缓存文件内容；不代理 git clone |
 | Registry 路由 | `/v2/` 探测、token/仓库/操作路径解析、Registry 头处理、tags `Link` 重写 | 不实现 push/upload/catalog；不缓存 manifest/blob |
 | Token broker | 按仓库获取、缓存、刷新 GHCR bearer token；单飞请求 | 不向客户端暴露 token；不持久化；不获取 PAT |
 | 鉴权与授权 | token 哈希查找、启停/过期检查、文件/Registry 规则或 `open` 判定 | 不保存请求历史；不提供管理接口 |
@@ -79,7 +80,7 @@ Docker / Podman / crane / skopeo
 - 文件入口与 Registry 入口使用不同路由集合；走错入口返回 404，不做跨入口回退或重定向。
 - 两个监听地址默认都是回环地址，由外部 nginx/Caddy 终止 TLS；不内置 TLS/ACME。
 - 配置路径由启动参数指定；启动时读取并校验。服务不写配置文件，也不监听文件变更事件；热加载只由 `SIGHUP` 触发。
-- 没有数据库、内容缓存目录、日志文件或后台 goroutine 定时器。唯一可变运行时状态是内存配额计数、并发信号量与 GHCR bearer token 缓存。
+- 没有数据库、内容缓存目录、日志文件或后台 goroutine 定时器。唯一可变运行时状态是内存配额计数、并发信号量、GHCR bearer token 缓存与 GitHub refs 元数据缓存。
 - GHCR token 缓存按仓库懒加载；没有后台刷新任务，过期或上游 401 时在请求路径上刷新。
 - 日志写 stderr，由 systemd/journald 收集；每条日志标注 `entry=files` 或 `entry=registry`。
 - 进程收到 `SIGTERM`/`SIGINT` 后停止两个 server 接收新请求，等待在途请求结束或超时退出。
@@ -311,6 +312,10 @@ Registry 入口只暴露拉取所需的操作：
 | 规则模式无匹配 | 403 |
 | 文件初始目标 scheme/端口不允许，或为私网/回环/保留地址 | 403 |
 | 文件入口目标为 `ghcr.io` | 403；GHCR 只允许经 Registry 入口 |
+| `gh/` 路径非法 | 400 |
+| `gh/` 仓库/版本不存在 | 404 |
+| `gh/` 元数据失败/限流 | 502 / 429 + `Retry-After` |
+| `gh/` 无 raw host 规则或 raw path 规则拒绝 | 403 |
 | 文件入口重定向到 `ghcr.io` | 502；不跟随 |
 | Registry 目标固定为 `ghcr.io`；任何构造/解析异常 | 502 |
 | 重定向目标被策略拒绝、跳数超限、目标非法 | 502 |
@@ -334,7 +339,7 @@ Registry 入口只暴露拉取所需的操作：
 - 一份 TOML、两个回环监听端口、两个独立路由；外部反向代理按两个域名分别转发并终止 TLS。
 - 文件入口支持 GitHub/GitLab.com/Codeberg/Gitea.com 自动改写与通用 HTTP(S) 文件（`ghcr.io` 除外）；Registry 入口固定 GHCR。
 - Registry 只支持公开镜像拉取；不支持 push/delete/catalog/uploads/私有仓库/PAT/其他 OCI registry。
-- 不缓存内容；GHCR bearer token 仅在内存缓存；配额计数仅在内存；进程重启清零。
+- 不缓存内容；GHCR bearer token 与 GitHub refs 元数据仅在内存缓存；配额计数仅在内存；进程重启清零。
 - 不运行 Docker daemon/containerd；不内置 TLS/ACME；不提供 UI、管理 API、数据库、CORS、指标端点或后台任务。
 - 部署由 systemd 管理，配置为只读 TOML；日志走 journald。
 - 配置字段、部署清单与验收命令见 [配置详细设计](../design/config.md)、[CLI、运行与部署详细设计](../design/operations.md) 与 [测试与验收](../testing.md)。
