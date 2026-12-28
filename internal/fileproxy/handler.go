@@ -150,11 +150,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var target *rewrite.Target
 	var err error
-	if strings.HasPrefix(rest, "gh/") {
+	switch {
+	case strings.HasPrefix(rest, ghcdn.RepoRoutePrefix):
 		var ghReq *ghcdn.Request
 		ghReq, err = ghcdn.Parse(rest, r.URL.RawQuery)
 		if err != nil {
-			errKind = "gh_invalid"
+			errKind = "github_invalid"
 			if errors.Is(err, ghcdn.ErrTooLong) {
 				httpx.WriteFileError(rec, id, http.StatusRequestURITooLong, "github path too long")
 			} else {
@@ -168,7 +169,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if h.ghResolver == nil {
-			errKind = "gh_unavailable"
+			errKind = "github_unavailable"
 			httpx.WriteFileError(rec, id, http.StatusServiceUnavailable, "github resolver unavailable")
 			return
 		}
@@ -178,7 +179,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				logStatus = 499
 				return
 			}
-			errKind = "gh_resolve"
+			errKind = "github_resolve"
 			switch {
 			case errors.Is(resolveErr, ghcdn.ErrTooLong):
 				httpx.WriteFileError(rec, id, http.StatusRequestURITooLong, "github path too long")
@@ -195,7 +196,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		target, err = rewrite.Parse(ghReq.RawURL(ref), r.URL.RawQuery, snap.AllowedSchemes, snap.AllowedPorts)
-	} else {
+	case strings.HasPrefix(rest, ghcdn.ReleaseRoutePrefix):
+		relReq, parseErr := ghcdn.ParseRelease(rest, r.URL.RawQuery)
+		if parseErr != nil {
+			errKind = "github_invalid"
+			if errors.Is(parseErr, ghcdn.ErrTooLong) {
+				httpx.WriteFileError(rec, id, http.StatusRequestURITooLong, "github path too long")
+			} else {
+				httpx.WriteFileError(rec, id, http.StatusBadRequest, "invalid github path")
+			}
+			return
+		}
+		if !snap.Open && !rules.HasHost(snap.Rules, "github.com") {
+			errKind = "rule_denied"
+			httpx.WriteFileError(rec, id, http.StatusForbidden, "target not allowed")
+			return
+		}
+		target, err = rewrite.Parse(relReq.ReleaseURL(), r.URL.RawQuery, snap.AllowedSchemes, snap.AllowedPorts)
+	case strings.HasPrefix(rest, "gh/"):
+		errKind = "github_invalid"
+		httpx.WriteFileError(rec, id, http.StatusBadRequest, "invalid github path")
+		return
+	default:
 		target, err = rewrite.Parse(rest, r.URL.RawQuery, snap.AllowedSchemes, snap.AllowedPorts)
 	}
 	if err != nil {

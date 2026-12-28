@@ -9,7 +9,8 @@
 | GET / HEAD | `/healthz` | 200，纯文本 `ok\n`；不检查外部依赖 |
 | GET | `/robots.txt` | 200，`User-agent: *` / `Disallow: /` |
 | GET / HEAD | `/<token>/<upstream-url>` | 文件反代主路径 |
-| GET / HEAD | `/<token>/gh/<owner>/<repo>[@<version>]/<path>` | jsDelivr 风格 GitHub 版本路由 |
+| GET / HEAD | `/<token>/gh/repo/<owner>/<repo>[@<version>]/<path>` | GitHub 仓库文件版本路由 |
+| GET / HEAD | `/<token>/gh/rel/<owner>/<repo>[@<tag 或 latest>]/<asset>` | GitHub Release 附件路由 |
 | 其他方法 | 上述非 `/v2/` 路径 | 405 + `Allow: GET, HEAD` |
 | 任意 | `/v2/...` | 404；Registry 路由不在该端口注册 |
 | 任意 | 其他路径 | 401 或 404，按 token/路径解析结果 |
@@ -27,14 +28,16 @@ https://files.example.com/<token>/https://<upstream-host>/<path>?<query>
 ```text
 https://files.example.com/dp-.../https://raw.githubusercontent.com/golang/go/master/README.md
 https://files.example.com/dp-.../https://github.com/golang/go/blob/master/README.md
-https://files.example.com/dp-.../https://github.com/cli/cli/releases/download/v2.0.0/gh_linux_amd64.tar.gz
-https://files.example.com/dp-.../gh/jquery/jquery@3.6.4/dist/jquery.min.js
-https://files.example.com/dp-.../gh/jquery/jquery@latest/dist/jquery.min.js
+https://files.example.com/dp-.../https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz
+https://files.example.com/dp-.../gh/repo/jquery/jquery@3.6.4/dist/jquery.min.js
+https://files.example.com/dp-.../gh/repo/jquery/jquery@latest/dist/jquery.min.js
+https://files.example.com/dp-.../gh/rel/cli/cli@latest/<asset>
+https://files.example.com/dp-.../gh/rel/cli/cli@v2.108.0/gh_2.108.0_linux_amd64.tar.gz
 ```
 
-- token 是首个路径段；其后是上游 URL，或以 `gh/` 开头的 GitHub 版本路径。
+- token 是首个路径段；其后是上游 URL、`gh/repo/` 仓库文件路径或 `gh/rel/` Release 附件路径。
 - query 原样透传；fragment 浏览器不会发送，不支持。
-- 文件入口不提供 `/v2/` 或通用的 `/<owner>/<repo>` 短路径；`gh/` 是唯一的内置 GitHub 版本路由命名空间。
+- 文件入口不提供 `/v2/` 或通用的 `/<owner>/<repo>` 短路径；`gh/` 下只有 `repo` 与 `rel` 两个内置能力命名空间。
 
 ## Token 提取与鉴权
 
@@ -105,9 +108,13 @@ token 之后接受：
 - 自建 GitLab/Gitea 不做网页改写；直接使用 raw 直链。
 
 
-## GitHub 版本路由（gh/）
+## GitHub 仓库与 Release 路由
 
-`gh/` 路由对齐 jsDelivr 的 GitHub 用法：`gh/<owner>/<repo>[@<version>]/<path>`。它不是通用 host 短链，只解析 GitHub 仓库路径。
+`gh` 是来源命名空间，第二段表示能力：`repo` 处理仓库 Git 树文件，`rel` 处理 GitHub Release 附件。
+
+### 仓库文件（gh/repo/）
+
+`gh/repo/` 路由对齐 jsDelivr 的 GitHub 用法：`gh/repo/<owner>/<repo>[@<version>]/<path>`。它不是通用 host 短链，只解析 GitHub 仓库路径。
 
 ### 版本选择
 
@@ -126,18 +133,31 @@ token 之后接受：
 - refs 元数据在进程内缓存 5 分钟、最多 128 个仓库；文件内容不缓存，每次仍回源 raw.githubusercontent.com。
 - 不支持 jsDelivr 的 minify、目录列表、combine、SRI、永久内容缓存。
 
-### 授权与安全
+### 仓库路由的授权与安全
 
 - 先做 raw host 规则预检：`open=false` 时必须存在启用的 `raw.githubusercontent.com` rule host（可被 `*.githubusercontent.com` 覆盖）；否则直接 403，不访问 GitHub 元数据。
 - 解析出版本后构造 `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>`，再按普通文件 URL 完整执行规则、SSRF、配额和响应头处理。
 - owner/repo/version/path 均先校验；`ref` 必须是 semver 实际 tag、默认分支 HEAD SHA 或用户给出的安全 ref；并拒绝路径点段、控制字符与反斜杠。
 - 元数据请求固定到 `github.com:443`，不来自用户输入；解析失败/上游错误映射为 502，限流映射为 429；不泄漏 token 或 query。
-- `gh/` 路由只存在于文件入口；Registry 入口收到 `gh/` 路径按 Registry 规则 404。
+- `gh/repo/` 路由只存在于文件入口；Registry 入口收到 `gh/repo/` 路径按 Registry 规则 404。
+
+### Release 附件（gh/rel/）
+
+`gh/rel/<owner>/<repo>[@<tag|latest>]/<asset>` 处理 GitHub Release 附件；附件不在 Git 树中，与仓库文件语义不同。
+
+- `@latest` 或省略版本：解析为 `https://github.com/<owner>/<repo>/releases/latest/download/<asset>`；由 GitHub 的 latest release 决定，不查询 GitHub REST API。
+- `@<tag>`：解析为 `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>`；tag 原样透传，不做 semver 范围解析，也不接受 branch/commit。
+- 不做版本选择元数据请求与缓存；不需要 Git refs；不缓存附件内容。
+- 先检查 `github.com` host 规则（`open=false`）；解析为目标 GitHub URL 后执行完整 path 规则、SSRF、配额与响应头处理。
+- GitHub 通常 302 到 `objects.githubusercontent.com` 等资产 CDN；由 netguard 逐跳校验并跟随，最终响应仍清洗头并附加安全头。
+- 无代码签名、digest 校验或附件内容检查；由客户端自行校验。
+- 状态：非法路径 400；无 `github.com` host 规则或 path 规则拒绝 403；GitHub 的 tag/asset 不存在按上游 404 透传；上游失败 502/504。
+- `gh/rel/` 只存在于文件入口；Registry 入口收到该路径按 Registry 规则 404。
 
 ## 规则与授权
 
 - 规则来源与 glob 语义见 [配置详细设计](config.md)。
-- 普通文件入口同时用**原始 URL**与**改写后 URL**匹配规则，任一命中即放行；`gh/` 路由在版本解析后只用得到的 raw URL 匹配规则，并要求存在 raw host 规则。
+- 普通文件入口同时用**原始 URL**与**改写后 URL**匹配规则，任一命中即放行；`gh/repo/` 路由在版本解析后只用得到的 raw URL 匹配规则，并要求存在 raw host 规则；`gh/rel/` 路由只要求 `github.com` 的 release path 规则。
 - `open=true` 跳过规则；文件入口仍拒绝 `ghcr.io`，`open` 不能放开该限制。
 - 无匹配 → 403；规则为空且 `open=false` → 全部 403。
 - 规则匹配使用解码后的 path；出站使用保留编码的 path。
@@ -236,9 +256,9 @@ Retry-After
 | 上游 DNS/连接/TLS/响应头失败 | 502/504 |
 | 上游 4xx/5xx | 原样状态码 + 允许的响应头 |
 | 上游 401/403 | 状态码透传，剥离 `WWW-Authenticate` |
-| `gh/` 路径非法 | 400 |
-| `gh/` 仓库/版本不存在 | 404 |
-| `gh/` 元数据上游失败/限流 | 502 / 429 + `Retry-After` |
+| `gh/repo/` 路径非法 | 400 |
+| `gh/repo/` 仓库/版本不存在 | 404 |
+| `gh/repo/` 元数据上游失败/限流 | 502 / 429 + `Retry-After` |
 | 客户端中止 | 日志 499，不再写响应 |
 
 ## 日志
@@ -263,15 +283,17 @@ TOKEN=dp-...
 curl -i  "https://files.example.com/$TOKEN/https://raw.githubusercontent.com/golang/go/master/README.md"
 curl -I  "https://files.example.com/$TOKEN/https://github.com/golang/go/blob/master/README.md"
 curl -i -r 0-99 "https://files.example.com/$TOKEN/https://raw.githubusercontent.com/golang/go/master/README.md"
-curl -i  "https://files.example.com/$TOKEN/https://github.com/cli/cli/releases/download/v2.0.0/gh_linux_amd64.tar.gz"
-curl -i  "https://files.example.com/$TOKEN/gh/jquery/jquery@3.6.4/dist/jquery.min.js"
-curl -i  "https://files.example.com/$TOKEN/gh/jquery/jquery@latest/dist/jquery.min.js"
-curl -i  "https://files.example.com/$TOKEN/gh/jquery/jquery@3.6/dist/jquery.min.js"
+curl -i  "https://files.example.com/$TOKEN/https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz"
+curl -i  "https://files.example.com/$TOKEN/gh/repo/jquery/jquery@3.6.4/dist/jquery.min.js"
+curl -i  "https://files.example.com/$TOKEN/gh/repo/jquery/jquery@latest/dist/jquery.min.js"
+curl -i  "https://files.example.com/$TOKEN/gh/repo/jquery/jquery@3.6/dist/jquery.min.js"
+curl -i  "https://files.example.com/$TOKEN/gh/rel/cli/cli@latest/<asset>"
+curl -i  "https://files.example.com/$TOKEN/gh/rel/cli/cli@v2.108.0/gh_2.108.0_linux_amd64.tar.gz"
 ```
 
 ## 边界与测试
 
 - `https://` 路径依赖前置代理保留重复斜杠；应用同时接受 `https:/` 容错。
 - 文件入口不处理 Registry；`/v2/` 一律 404。
-- 需覆盖：所有容错形式、编码 path、点段、`ghcr.io` 初始/重定向、所有改写站点、`gh/` 版本选择/latest 回退/规则/元数据错误、Range/HEAD/304/302、配额、头清洗、日志脱敏。
+- 需覆盖：所有容错形式、编码 path、点段、`ghcr.io` 初始/重定向、所有改写站点、`gh/repo/` 版本选择/latest 回退/规则/元数据错误、`gh/rel/` latest/tag/asset/规则、非能力 `gh` 路径 400、Range/HEAD/304/302、配额、头清洗、日志脱敏。
 - 测试矩阵见 [测试](../testing.md)。

@@ -19,13 +19,13 @@ func TestParseAndRawURL(t *testing.T) {
 		version string
 		file    string
 	}{
-		{"gh/jquery/jquery@3.6.4/dist/jquery.min.js", "jquery", "jquery", "3.6.4", "dist/jquery.min.js"},
-		{"gh/jquery/jquery@latest/dist/jquery.min.js", "jquery", "jquery", "latest", "dist/jquery.min.js"},
-		{"gh/jquery/jquery/dist/jquery.min.js", "jquery", "jquery", "", "dist/jquery.min.js"},
-		{"gh/owner/repo@v1.2.3/a.js", "owner", "repo", "v1.2.3", "a.js"},
-		{"gh/owner/repo@main/a/b.js", "owner", "repo", "main", "a/b.js"},
-		{"gh/owner/repo@3/a.js", "owner", "repo", "3", "a.js"},
-		{"gh/owner/repo@3.6/a.js", "owner", "repo", "3.6", "a.js"},
+		{"gh/repo/jquery/jquery@3.6.4/dist/jquery.min.js", "jquery", "jquery", "3.6.4", "dist/jquery.min.js"},
+		{"gh/repo/jquery/jquery@latest/dist/jquery.min.js", "jquery", "jquery", "latest", "dist/jquery.min.js"},
+		{"gh/repo/jquery/jquery/dist/jquery.min.js", "jquery", "jquery", "", "dist/jquery.min.js"},
+		{"gh/repo/owner/repo@v1.2.3/a.js", "owner", "repo", "v1.2.3", "a.js"},
+		{"gh/repo/owner/repo@main/a/b.js", "owner", "repo", "main", "a/b.js"},
+		{"gh/repo/owner/repo@3/a.js", "owner", "repo", "3", "a.js"},
+		{"gh/repo/owner/repo@3.6/a.js", "owner", "repo", "3.6", "a.js"},
 	}
 	for _, tc := range cases {
 		got, err := Parse(tc.rest, "")
@@ -36,25 +36,25 @@ func TestParseAndRawURL(t *testing.T) {
 			t.Errorf("Parse(%q) = %+v", tc.rest, got)
 		}
 	}
-	req, _ := Parse("gh/owner/repo@v1.2.3/a.js", "")
+	req, _ := Parse("gh/repo/owner/repo@v1.2.3/a.js", "")
 	if got := req.RawURL("v1.2.3"); got != "https://raw.githubusercontent.com/owner/repo/v1.2.3/a.js" {
 		t.Fatalf("RawURL = %q", got)
 	}
-	if _, err := Parse("gh/owner/repo@3.6/a.js", strings.Repeat("a", MaxLength)); !errors.Is(err, ErrTooLong) {
+	if _, err := Parse("gh/repo/owner/repo@3.6/a.js", strings.Repeat("a", MaxLength)); !errors.Is(err, ErrTooLong) {
 		t.Fatalf("too long error = %v", err)
 	}
 	bad := []string{
 		"https://example.com/gh/owner/repo/file",
-		"gh/owner",
-		"gh/owner/repo",
-		"gh/owner/repo@",
-		"gh/owner/repo@/file",
-		"gh/owner/repo@bad ref/file",
-		"gh/owner/repo@../file",
-		"gh/owner/repo/../file",
-		"gh/owner/repo/%2e%2e/file",
-		"gh/owner/repo/a//b",
-		"gh/-owner/repo/file",
+		"gh/repo/owner",
+		"gh/repo/owner/repo",
+		"gh/repo/owner/repo@",
+		"gh/repo/owner/repo@/file",
+		"gh/repo/owner/repo@bad ref/file",
+		"gh/repo/owner/repo@../file",
+		"gh/repo/owner/repo/../file",
+		"gh/repo/owner/repo/%2e%2e/file",
+		"gh/repo/owner/repo/a//b",
+		"gh/repo/-owner/repo/file",
 	}
 	for _, rest := range bad {
 		if _, err := Parse(rest, ""); err == nil {
@@ -237,5 +237,43 @@ func TestResolverFallbackAndErrors(t *testing.T) {
 	f.status = http.StatusInternalServerError
 	if _, err := r.Resolve(context.Background(), "owner", "broken", "latest"); !errors.Is(err, ErrUpstream) {
 		t.Fatalf("500 error = %v", err)
+	}
+}
+
+func TestParseRelease(t *testing.T) {
+	cases := []struct {
+		rest    string
+		owner   string
+		repo    string
+		version string
+		asset   string
+		url     string
+	}{
+		{"gh/rel/cli/cli@latest/gh_2.108.0_linux_amd64.tar.gz", "cli", "cli", "latest", "gh_2.108.0_linux_amd64.tar.gz", "https://github.com/cli/cli/releases/latest/download/gh_2.108.0_linux_amd64.tar.gz"},
+		{"gh/rel/cli/cli@v2.108.0/gh_2.108.0_linux_amd64.tar.gz", "cli", "cli", "v2.108.0", "gh_2.108.0_linux_amd64.tar.gz", "https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz"},
+		{"gh/rel/cli/cli/gh_2.108.0_linux_amd64.tar.gz", "cli", "cli", "", "gh_2.108.0_linux_amd64.tar.gz", "https://github.com/cli/cli/releases/latest/download/gh_2.108.0_linux_amd64.tar.gz"},
+	}
+	for _, tc := range cases {
+		req, err := ParseRelease(tc.rest, "")
+		if err != nil {
+			t.Fatalf("ParseRelease(%q): %v", tc.rest, err)
+		}
+		if req.Owner != tc.owner || req.Repo != tc.repo || req.Version != tc.version || req.Asset != tc.asset {
+			t.Errorf("ParseRelease(%q) = %+v", tc.rest, req)
+		}
+		if got := req.ReleaseURL(); got != tc.url {
+			t.Errorf("ReleaseURL(%q) = %q, want %q", tc.rest, got, tc.url)
+		}
+	}
+	for _, rest := range []string{
+		"gh/rel/cli",
+		"gh/rel/cli/cli",
+		"gh/rel/cli/cli@latest/",
+		"gh/rel/cli/cli@latest/../x",
+		"gh/rel/cli/cli@bad ref/x",
+	} {
+		if _, err := ParseRelease(rest, ""); err == nil {
+			t.Errorf("ParseRelease(%q) unexpectedly succeeded", rest)
+		}
 	}
 }

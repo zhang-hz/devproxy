@@ -60,7 +60,7 @@ Docker / Podman / crane / skopeo
 | Docker/OCI 客户端 | 用镜像引用 `ghcr.example.com/<token>/<owner>/<image>:tag` 发起标准 Registry V2 请求，校验 digest | 不参与 GHCR 认证挑战；不直接访问 ghcr.io |
 | 反向代理 | 两个域名的 TLS 终止、公网边界、访问日志；按域名转发到对应回环端口 | 不承载 token 校验、规则授权、Registry 认证或内容缓存 |
 | 应用粗粒度限速 | 固定 100 req/s/IP、burst 200 的进程内令牌桶 | 不是 token 配额，不能替代边缘限速 |
-| 文件路由 | 保留路由、方法限制、token 提取、文件 URL 解析与站点改写、`gh/` 版本路由、响应头处理 | 不读取大响应体到内存；不做内容渲染 |
+| 文件路由 | 保留路由、方法限制、token 提取、文件 URL 解析与站点改写、`gh/repo/` 版本路由、`gh/rel/` Release 附件路由、响应头处理 | 不读取大响应体到内存；不做内容渲染 |
 | GitHub 版本解析 | 读取公开仓库 Git refs 元数据，解析精确 tag/范围/latest，构造 raw URL | 不使用 PAT/REST API；不缓存文件内容；不代理 git clone |
 | Registry 路由 | `/v2/` 探测、token/仓库/操作路径解析、Registry 头处理、tags `Link` 重写 | 不实现 push/upload/catalog；不缓存 manifest/blob |
 | Token broker | 按仓库获取、缓存、刷新 GHCR bearer token；单飞请求 | 不向客户端暴露 token；不持久化；不获取 PAT |
@@ -312,10 +312,11 @@ Registry 入口只暴露拉取所需的操作：
 | 规则模式无匹配 | 403 |
 | 文件初始目标 scheme/端口不允许，或为私网/回环/保留地址 | 403 |
 | 文件入口目标为 `ghcr.io` | 403；GHCR 只允许经 Registry 入口 |
-| `gh/` 路径非法 | 400 |
-| `gh/` 仓库/版本不存在 | 404 |
-| `gh/` 元数据失败/限流 | 502 / 429 + `Retry-After` |
-| `gh/` 无 raw host 规则或 raw path 规则拒绝 | 403 |
+| `gh/repo/` 或 `gh/rel/` 路径非法 | 400 |
+| `gh/repo/` 仓库/版本不存在 | 404 |
+| `gh/repo/` 元数据失败/限流 | 502 / 429 + `Retry-After` |
+| `gh/repo/` 无 raw host 规则或 `gh/rel/` 无 github release 规则 | 403 |
+| `gh/rel/` tag/asset 不存在 | 上游 GitHub 404 |
 | 文件入口重定向到 `ghcr.io` | 502；不跟随 |
 | Registry 目标固定为 `ghcr.io`；任何构造/解析异常 | 502 |
 | 重定向目标被策略拒绝、跳数超限、目标非法 | 502 |

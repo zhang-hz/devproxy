@@ -114,6 +114,7 @@
 - 每 token QPS、日请求、日字节、并发；全局并发；非阻塞 429。
 - 无内容缓存，避免磁盘写满与内容投毒；GHCR token 缓存有界（512 repo）；GitHub refs 元数据缓存有 TTL（5 分钟）和条目上限（128）。
 - GitHub 版本路由的元数据请求固定到 `github.com:443`，仓库/版本解析后仍执行 raw host/path 规则；不读取或保存 GitHub 文件内容，不支持私有仓库或 PAT。
+- `gh/rel/` 只构造固定 `github.com/<owner>/<repo>/releases/...` 目标并跟随 GitHub 的 302 到资产 CDN；不查询 GitHub API、不解析本地版本元数据、不缓存附件内容；仍需 `github.com` release path 规则。
 - 不读取请求体；方法限制为 GET/HEAD；路径/URL 长度受限。
 - 单飞避免 GHCR token 端点被并发放大；token 缓存减少认证开销。
 - 客户端断开取消上游请求并释放信号量；响应流式传输，不整体缓冲。

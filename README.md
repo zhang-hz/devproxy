@@ -2,7 +2,7 @@
 
 devproxy 是一个单用户、配置驱动的 HTTP 文件与 OCI 镜像拉取反代。一个 Go 进程提供两个独立入口，共用同一份 TOML 配置、同一组 token、规则与配额：
 
-- **文件入口**：`https://files.example.com/<token>/https://<upstream-url>`，代理 GitHub raw、Release 资产、GitLab/Codeberg/Gitea 文件，以及规则允许的其他 HTTP(S) 文件。另提供 jsDelivr 风格的 GitHub 版本路由 `/<token>/gh/<owner>/<repo>@<version>/<path>`，支持精确版本、版本范围、`latest` 或省略版本。
+- **文件入口**：`https://files.example.com/<token>/https://<upstream-url>`，代理 GitHub raw、Release 资产、GitLab/Codeberg/Gitea 文件，以及规则允许的其他 HTTP(S) 文件。另提供 `gh/repo`（仓库文件版本解析）与 `gh/rel`（GitHub Release 附件）两类路由。
 - **Registry 入口**：`docker pull ghcr.example.com/<token>/<owner>/<image>:tag`，代理 GHCR 公开镜像的 OCI/Docker Distribution V2 拉取。
 
 两个入口由外部反向代理按域名映射到同一进程的两个回环端口。系统无管理 UI、无数据库、无内容缓存；GHCR token 由代理内部获取并仅在内存缓存。
@@ -14,10 +14,14 @@ devproxy 是一个单用户、配置驱动的 HTTP 文件与 OCI 镜像拉取反
 https://files.example.com/<token>/https://raw.githubusercontent.com/golang/go/master/README.md
 https://files.example.com/<token>/https://github.com/golang/go/blob/master/README.md
 
-# jsDelivr 风格 GitHub 版本路由（规则需允许 raw.githubusercontent.com）
-https://files.example.com/<token>/gh/jquery/jquery@3.6.4/dist/jquery.min.js
-https://files.example.com/<token>/gh/jquery/jquery@latest/dist/jquery.min.js
-https://files.example.com/<token>/gh/jquery/jquery/dist/jquery.min.js
+# GitHub 仓库文件（规则需允许 raw.githubusercontent.com）
+https://files.example.com/<token>/gh/repo/jquery/jquery@3.6.4/dist/jquery.min.js
+https://files.example.com/<token>/gh/repo/jquery/jquery@latest/dist/jquery.min.js
+https://files.example.com/<token>/gh/repo/jquery/jquery/dist/jquery.min.js
+
+# GitHub Release 附件（规则需允许对应 github.com/.../releases/... 路径）
+https://files.example.com/<token>/gh/rel/cli/cli@latest/<asset>
+https://files.example.com/<token>/gh/rel/cli/cli@v2.108.0/gh_2.108.0_linux_amd64.tar.gz
 
 # GHCR
 docker pull ghcr.example.com/<token>/astral-sh/uv:latest
@@ -28,22 +32,33 @@ docker pull ghcr.example.com/<token>/astral-sh/uv:latest
 - 文件入口拒绝 `ghcr.io`；GHCR 只能经 Registry 入口访问。
 - Registry 入口只支持公开镜像 pull，不支持 push、delete、catalog、uploads、私有仓库、PAT 或其他 OCI registry。
 
-### GitHub 版本路由（jsDelivr 风格）
+### GitHub 仓库文件与 Release 路由
+
+选择 `gh` 作为来源命名空间，用第二段区分能力：`repo` 表示仓库 Git 树文件，`rel` 表示 GitHub Release 附件。该来源前缀与 jsDelivr 习惯一致，也便于后续扩展其他来源。
 
 ```text
-https://files.example.com/<token>/gh/<owner>/<repo>@<version>/<path>
-https://files.example.com/<token>/gh/<owner>/<repo>@latest/<path>
-https://files.example.com/<token>/gh/<owner>/<repo>/<path>      # 省略版本 = latest
+https://files.example.com/<token>/gh/repo/<owner>/<repo>@<version>/<path>
+https://files.example.com/<token>/gh/repo/<owner>/<repo>@latest/<path>
+https://files.example.com/<token>/gh/repo/<owner>/<repo>/<path>      # 省略版本 = latest
+
+https://files.example.com/<token>/gh/rel/<owner>/<repo>@<tag>/<asset>
+https://files.example.com/<token>/gh/rel/<owner>/<repo>@latest/<asset>
+https://files.example.com/<token>/gh/rel/<owner>/<repo>/<asset>      # 省略版本 = latest release
 ```
 
-- `@3.6.4`：精确 tag；也支持 `v3.6.4`、分支或 commit；leading `v` 在 semver tag 比较中被忽略。
-- `@3`、`@3.6`：最高匹配的 semver tag 范围（按 SemVer 优先级，包含预发布 tag）；不实现完整 npm semver range 语法。
-- `@latest` 或省略：最高 semver tag；没有可比较 semver tag 时回退仓库默认分支的 HEAD commit。当前行为包含预发布 tag。
-- 分支名不能含 `/`；含 `/` 的分支请使用 commit SHA。
-- 版本解析使用 GitHub 公开 Git refs 元数据，不依赖 GitHub REST API 或 PAT；元数据在内存缓存 5 分钟，文件内容不缓存。
-- `gh/` 路由解析为 `raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>`，仍受文件规则约束；示例配置已加入 `raw.githubusercontent.com/jquery/jquery/**` 规则。`open=false` 且无对应 raw host 规则时返回 403。
-- 不支持 jsDelivr 的 minify、目录列表、combine、SRI、永久 CDN 缓存或“缺文件回退旧版本”。
-- 失败状态：非法路径 400；仓库/版本不存在 404；GitHub 元数据上游失败 502；元数据限流 429；规则拒绝 403。
+目标 URL 与规则：
+
+- `gh/repo/...` 解析为 `raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>`；需要 `raw.githubusercontent.com` 的 raw host/path 规则。示例配置已加入 `raw.githubusercontent.com/jquery/jquery/**`。
+- `gh/rel/...` 解析为 `github.com/<owner>/<repo>/releases/download/<tag>/<asset>`，`@latest`/省略解析为 `github.com/<owner>/<repo>/releases/latest/download/<asset>`；需要 `github.com` 对应 `/releases/...` 的规则。示例配置已加入 `github.com/cli/cli/releases/**`。
+- 两条路由仍受文件规则约束；`open=false` 且无对应 host 规则时返回 403。
+
+版本选择：
+
+- `gh/repo`：`@3.6.4` 精确 tag；也支持 `v3.6.4`、分支或 commit；leading `v` 在 semver tag 比较中忽略；`@3`/`@3.6` 为最高匹配 semver tag 范围（含预发布）；`@latest` 或省略为最高 semver tag，无可比较 semver tag 时回退默认分支 HEAD commit。分支名不能含 `/`；含 `/` 的分支请使用 commit SHA。
+- `gh/rel`：`@latest` 或省略使用 GitHub `releases/latest`；`@<tag>` 使用该 release tag；不做 semver 范围解析，也不解析 branch/commit。
+- `gh/repo` 的版本解析使用 GitHub 公开 Git refs 元数据，不依赖 GitHub REST API 或 PAT；元数据在内存缓存 5 分钟，文件内容不缓存。`gh/rel` 不需要版本元数据。
+- 不提供“缺文件回退旧版本”、minify、目录列表、combine、SRI 或永久 CDN 缓存。
+- 失败状态：非法路径 400；`gh/repo` 仓库/版本不存在 404；GitHub 元数据上游失败 502；元数据限流 429；`gh/rel` 的 tag/asset 不存在由 GitHub 返回 404；规则拒绝 403。
 
 ## 构建
 
@@ -84,8 +99,9 @@ chmod 600 config.toml
 ```bash
 curl -fsS http://127.0.0.1:8080/healthz
 curl -i "http://127.0.0.1:8080/<token>/https://raw.githubusercontent.com/golang/go/master/README.md"
-curl -i "http://127.0.0.1:8080/<token>/gh/jquery/jquery@3.6.4/dist/jquery.min.js"
-curl -i "http://127.0.0.1:8080/<token>/gh/jquery/jquery@latest/dist/jquery.min.js"
+curl -i "http://127.0.0.1:8080/<token>/gh/repo/jquery/jquery@3.6.4/dist/jquery.min.js"
+curl -i "http://127.0.0.1:8080/<token>/gh/repo/jquery/jquery@latest/dist/jquery.min.js"
+curl -i "http://127.0.0.1:8080/<token>/gh/rel/cli/cli@latest/<asset>"
 curl -i http://127.0.0.1:8081/v2/
 ```
 

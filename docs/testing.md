@@ -94,11 +94,11 @@
 | RW-14 | `ghcr.io` 初始目标 | 403 |
 | RW-15 | 文件入口 `/v2/...` | 404 |
 
-### GitHub 版本路由
+### GitHub 仓库与 Release 路由
 
 | ID | 场景 | 期望 |
 |---|---|---|
-| GH-01 | `gh/<owner>/<repo>@3.6.4/file` | 解析为 raw 精确 tag |
+| GH-01 | `gh/repo/<owner>/<repo>@3.6.4/file` | 解析为 raw 精确 tag |
 | GH-02 | `@latest` / 省略版本 | 最高 semver tag |
 | GH-03 | `@3` / `@3.6` | 最高匹配 tag |
 | GH-04 | leading `v` / 预发布 tag | 与 semver 语义一致 |
@@ -110,6 +110,13 @@
 | GH-10 | 元数据缓存 TTL | 5 分钟内不重复请求 |
 | GH-11 | Range/HEAD/query | 普通文件链路语义 |
 | GH-12 | 文件内容 | 不缓存，每次回源 |
+| GH-13 | 非 `gh/repo`、`gh/rel` 的 `/gh/...` 路径 | 400，不做兼容跳转 |
+| REL-01 | `gh/rel/<owner>/<repo>@latest/<asset>` | GitHub `releases/latest/download` |
+| REL-02 | `@<tag>` | GitHub `releases/download/<tag>/<asset>` |
+| REL-03 | 无 `github.com` host/path 规则 | 403，不访问上游 |
+| REL-04 | tag/asset 不存在 | GitHub 404 透传 |
+| REL-05 | 302 到 Release CDN | 服务端跟随并清洗响应头 |
+| REL-06 | Range/HEAD/query | 普通文件链路语义 |
 
 ### 规则与授权
 
@@ -248,9 +255,11 @@ curl -fsS http://127.0.0.1:8080/healthz
 curl -i   "http://127.0.0.1:8080/$TOKEN/https://raw.githubusercontent.com/golang/go/master/README.md"
 curl -I   "http://127.0.0.1:8080/$TOKEN/https://github.com/golang/go/blob/master/README.md"
 curl -i -r 0-99 "http://127.0.0.1:8080/$TOKEN/https://raw.githubusercontent.com/golang/go/master/README.md"
-curl -i   "http://127.0.0.1:8080/$TOKEN/gh/jquery/jquery@3.6.4/dist/jquery.min.js"
-curl -i   "http://127.0.0.1:8080/$TOKEN/gh/jquery/jquery@latest/dist/jquery.min.js"
-curl -i   "http://127.0.0.1:8080/$TOKEN/gh/jquery/jquery/dist/jquery.min.js"
+curl -i   "http://127.0.0.1:8080/$TOKEN/gh/repo/jquery/jquery@3.6.4/dist/jquery.min.js"
+curl -i   "http://127.0.0.1:8080/$TOKEN/gh/repo/jquery/jquery@latest/dist/jquery.min.js"
+curl -i   "http://127.0.0.1:8080/$TOKEN/gh/repo/jquery/jquery/dist/jquery.min.js"
+curl -i   "http://127.0.0.1:8080/$TOKEN/gh/rel/cli/cli@latest/<asset>"
+curl -i   "http://127.0.0.1:8080/$TOKEN/gh/rel/cli/cli@v2.108.0/gh_2.108.0_linux_amd64.tar.gz"
 curl -i   "http://127.0.0.1:8080/$TOKEN/https://ghcr.io/v2/"          # 应 403
 curl -i   "http://127.0.0.1:8080/$TOKEN/https://127.0.0.1/"           # 应 403
 curl -i   "http://127.0.0.1:8080/bad-token/https://raw.githubusercontent.com/"  # 401

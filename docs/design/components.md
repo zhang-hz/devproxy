@@ -39,7 +39,8 @@ CLI / main
 | `RegistryRequest` | URL token 哈希、repository、operation、reference、raw query | 由 Registry 路径解析器创建；repository 已剥离 token 并校验 |
 | `Lease` | 已获取的全局/单 token 并发、token 哈希、请求开始时间 | 请求结束必须且只能释放一次；日字节通过原子预留/退款计算 |
 | `GHCRToken` | bearer token 字符串、获取时间 | 只存在 broker 内存；不出现在日志/响应；过期通过 401 刷新 |
-| `GHVersionRequest` | owner、repo、version selector、file path | 由 `gh/` 路径解析器创建；owner/repo/selector 经过严格校验 |
+| `GHVersionRequest` | owner、repo、version selector、file path | 由 `gh/repo/` 路径解析器创建；owner/repo/selector 经过严格校验 |
+| `GHReleaseRequest` | owner、repo、tag/latest、asset | 由 `gh/rel/` 路径解析器创建；不触发元数据解析 |
 | `GHRefs` | 语义化 tag 列表、HEAD commit SHA、抓取时间 | 内存缓存 5 分钟；不缓存文件内容；不包含凭证 |
 | `HTTPError` | 状态码、错误类别、可安全输出的消息 | 不包含 token、GHCR token、query 或上游内部细节 |
 
@@ -83,7 +84,7 @@ CLI / main
 
 ### GitHub 版本解析（ghcdn）
 
-- 输入：`gh/<owner>/<repo>[@<version>]/<path>` 的 owner、repo、selector、file path。
+- 输入：`gh/repo/<owner>/<repo>[@<version>]/<path>` 的 owner、repo、selector、file path；`gh/rel/` 的 owner、repo、tag/latest、asset 由同一解析器校验后直接构造 GitHub release URL。
 - 输出：可放入 `raw.githubusercontent.com` 的 Git ref 或 commit SHA。
 - selector 分类：精确 semver tag（leading `v` 忽略）、`@3`/`@3.6` 范围、`latest`/省略、其他精确 branch/tag/commit。
 - 读取公开仓库的 Git smart HTTP refs；解析 tag 与 HEAD commit，不调用 GitHub REST API、不使用 PAT。
@@ -133,7 +134,7 @@ CLI / main
 ### 文件入口 handler
 
 - 注册：`GET|HEAD /healthz`、`GET /robots.txt`、`GET|HEAD /<token>/...`。
-- 处理顺序：CIDR 客户端 IP → token → 文件 URL 解析/`gh/` 版本解析/改写 → 规则/open → 目标安全 → 配额 → 上游 → 响应头/流 → 日志。
+- 处理顺序：CIDR 客户端 IP → token → 文件 URL 解析/`gh/repo/` 版本解析/`gh/rel/` Release 路径/改写 → 规则/open → 目标安全 → 配额 → 上游 → 响应头/流 → 日志。
 - 拒绝：`/v2/...`、错误方法、`ghcr.io` 目标、userinfo、穿越路径、非法 scheme/端口。
 - 文件错误为纯文本；安全头与 CSP sandbox 由公共头模块添加。
 - 具体见 [文件入口](file-entry.md)。

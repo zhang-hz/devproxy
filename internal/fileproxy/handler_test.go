@@ -364,10 +364,10 @@ func TestGHRouteResolution(t *testing.T) {
 		ref      string
 		rawPath  string
 	}{
-		{"/" + tokenSecret + "/gh/jquery/jquery@3.6.4/dist/jquery.min.js", "3.6.4", "v3.6.4", "/jquery/jquery/v3.6.4/dist/jquery.min.js"},
-		{"/" + tokenSecret + "/gh/jquery/jquery@latest/dist/jquery.min.js", "latest", "4.1.0", "/jquery/jquery/4.1.0/dist/jquery.min.js"},
-		{"/" + tokenSecret + "/gh/jquery/jquery/dist/jquery.min.js", "", "4.1.0", "/jquery/jquery/4.1.0/dist/jquery.min.js"},
-		{"/" + tokenSecret + "/gh/jquery/jquery@3.6/dist/jquery.min.js", "3.6", "3.6.4", "/jquery/jquery/3.6.4/dist/jquery.min.js"},
+		{"/" + tokenSecret + "/gh/repo/jquery/jquery@3.6.4/dist/jquery.min.js", "3.6.4", "v3.6.4", "/jquery/jquery/v3.6.4/dist/jquery.min.js"},
+		{"/" + tokenSecret + "/gh/repo/jquery/jquery@latest/dist/jquery.min.js", "latest", "4.1.0", "/jquery/jquery/4.1.0/dist/jquery.min.js"},
+		{"/" + tokenSecret + "/gh/repo/jquery/jquery/dist/jquery.min.js", "", "4.1.0", "/jquery/jquery/4.1.0/dist/jquery.min.js"},
+		{"/" + tokenSecret + "/gh/repo/jquery/jquery@3.6/dist/jquery.min.js", "3.6", "3.6.4", "/jquery/jquery/3.6.4/dist/jquery.min.js"},
 	}
 	for _, tc := range caseData {
 		resolver := &fakeGHResolver{result: tc.ref}
@@ -397,7 +397,7 @@ func TestGHRouteRuleAndErrors(t *testing.T) {
 	noRules.Rules = nil
 	h := newGHHandler(t, noRules, doer, resolver)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/jquery/jquery@latest/dist/jquery.min.js", ""))
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/repo/jquery/jquery@latest/dist/jquery.min.js", ""))
 	if rec.Code != http.StatusForbidden || resolver.calls != 0 {
 		t.Fatalf("no raw rule = %d resolver calls=%d", rec.Code, resolver.calls)
 	}
@@ -413,7 +413,7 @@ func TestGHRouteRuleAndErrors(t *testing.T) {
 		resolver := &fakeGHResolver{err: tc.err}
 		h := newGHHandler(t, loadSnapshot(t, ""), doer, resolver)
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/jquery/jquery@latest/dist/jquery.min.js", ""))
+		h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/repo/jquery/jquery@latest/dist/jquery.min.js", ""))
 		if rec.Code != tc.status {
 			t.Errorf("resolver error %v => %d, want %d", tc.err, rec.Code, tc.status)
 		}
@@ -424,15 +424,15 @@ func TestGHRouteRuleAndErrors(t *testing.T) {
 
 	h = newGHHandler(t, loadSnapshot(t, ""), doer, nil)
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/jquery/jquery@latest/dist/jquery.min.js", ""))
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/repo/jquery/jquery@latest/dist/jquery.min.js", ""))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil resolver = %d", rec.Code)
 	}
 
 	for _, path := range []string{
-		"/" + tokenSecret + "/gh/jquery",
-		"/" + tokenSecret + "/gh/jquery/jquery@/dist/x.js",
-		"/" + tokenSecret + "/gh/jquery/jquery@../x.js",
+		"/" + tokenSecret + "/gh/repo/jquery",
+		"/" + tokenSecret + "/gh/repo/jquery/jquery@/dist/x.js",
+		"/" + tokenSecret + "/gh/repo/jquery/jquery@../x.js",
 	} {
 		h := newGHHandler(t, loadSnapshot(t, ""), doer, &fakeGHResolver{result: "1.0.0"})
 		rec := httptest.NewRecorder()
@@ -440,5 +440,78 @@ func TestGHRouteRuleAndErrors(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s => %d, want 400", path, rec.Code)
 		}
+	}
+}
+
+func TestInvalidGHRoute(t *testing.T) {
+	h := newGHHandler(t, loadSnapshot(t, ""), &fakeDoer{}, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/jquery/jquery@3.6.4/dist/x.js", "a=1"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid gh route = %d %q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Fatalf("invalid gh route redirects to %q", got)
+	}
+}
+
+func TestReleaseRoute(t *testing.T) {
+	extra := `
+[[rules]]
+name = "cli releases"
+host = "github.com"
+path = "/cli/cli/releases/**"
+`
+	snap := loadSnapshot(t, extra)
+	cases := []struct {
+		path string
+		want string
+	}{
+		{"/" + tokenSecret + "/gh/rel/cli/cli@latest/gh_2.108.0_linux_amd64.tar.gz", "https://github.com/cli/cli/releases/latest/download/gh_2.108.0_linux_amd64.tar.gz"},
+		{"/" + tokenSecret + "/gh/rel/cli/cli@v2.108.0/gh_2.108.0_linux_amd64.tar.gz", "https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz"},
+		{"/" + tokenSecret + "/gh/rel/cli/cli/gh_2.108.0_linux_amd64.tar.gz", "https://github.com/cli/cli/releases/latest/download/gh_2.108.0_linux_amd64.tar.gz"},
+	}
+	for _, tc := range cases {
+		doer := &fakeDoer{resp: response(http.StatusOK, "asset", nil)}
+		h := newGHHandler(t, snap, doer, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(http.MethodGet, tc.path, "x=1"))
+		if rec.Code != http.StatusOK || rec.Body.String() != "asset" {
+			t.Fatalf("%s => %d %q", tc.path, rec.Code, rec.Body.String())
+		}
+		if doer.req == nil || doer.req.URL.String() != tc.want+"?x=1" {
+			t.Fatalf("%s upstream = %v", tc.path, doer.req.URL)
+		}
+	}
+}
+
+func TestReleaseRouteRulesAndErrors(t *testing.T) {
+	doer := &fakeDoer{resp: response(http.StatusOK, "asset", nil)}
+	noRules := loadSnapshot(t, "")
+	noRules.Rules = nil
+	h := newGHHandler(t, noRules, doer, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/rel/cli/cli@latest/a.tar.gz", ""))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("release without github rule = %d", rec.Code)
+	}
+	for _, path := range []string{
+		"/" + tokenSecret + "/gh/rel/cli/cli@latest",
+		"/" + tokenSecret + "/gh/rel/cli/cli@latest/",
+		"/" + tokenSecret + "/gh/rel/cli/cli@../a.tar.gz",
+		"/" + tokenSecret + "/gh/rel/cli/cli@bad ref/a.tar.gz",
+	} {
+		h := newGHHandler(t, loadSnapshot(t, ""), doer, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, request(http.MethodGet, path, ""))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s => %d, want 400", path, rec.Code)
+		}
+	}
+	h = newGHHandler(t, loadSnapshot(t, ""), doer, nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, request(http.MethodGet, "/"+tokenSecret+"/gh/unknown/x", ""))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown github namespace = %d", rec.Code)
 	}
 }

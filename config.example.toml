@@ -45,9 +45,15 @@ host = "ghcr.io"
 path = "/v2/astral-sh/uv/**"
 enabled = true
 
-# jsDelivr-style gh/ requests resolve to raw.githubusercontent.com.
+# gh/repo/... resolves to raw.githubusercontent.com.
 # Add one rule per GitHub repository/path you want to expose.
 [[rules]]
 name = "github raw jquery"
 host = "raw.githubusercontent.com"
 path = "/jquery/jquery/**"
+
+# gh/rel/... resolves to github.com/.../releases/... .
+[[rules]]
+name = "github releases cli"
+host = "github.com"
+path = "/cli/cli/releases/**"
